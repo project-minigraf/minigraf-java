@@ -36,7 +36,6 @@ println(result)  // {"transacted":<tx id>}
 From Java, use `io.github.project_minigraf.minigraf.Minigraf.openInMemory()` / `Minigraf.open(path)`.
 See [java/README.md](java/README.md) for supported platforms and Java usage.
 
-<!-- @since v3.0.0 -->
 ## Incoming references (v3)
 
 Inside a write transaction, `incomingRefs(target, maxLinks, maxRecords)` returns a

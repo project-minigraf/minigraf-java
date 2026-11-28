@@ -317,7 +317,6 @@ try (MiniGrafWriteTransaction tx = db.beginWriteWith(Minigraf.txOptions().chunkF
 - Rules registered inside a transaction stay registered after a rollback.
 - The transaction keeps its database open until it is closed.
 
-<!-- @since v3.0.0 -->
 ### Incoming references (v3)
 
 `tx.incomingRefs(target: String, maxLinks: Long, maxRecords: Long)` discovers all
