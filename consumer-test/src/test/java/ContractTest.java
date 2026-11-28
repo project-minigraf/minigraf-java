@@ -5,6 +5,9 @@ import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
+import io.github.project_minigraf.minigraf.IncomingRef;
+import io.github.project_minigraf.minigraf.IncomingRefBudget;
+import io.github.project_minigraf.minigraf.IncomingRefs;
 import io.github.project_minigraf.minigraf.MiniGrafAccumulator;
 import io.github.project_minigraf.minigraf.MiniGrafDb;
 import io.github.project_minigraf.minigraf.MiniGrafException;
@@ -171,6 +174,25 @@ class ContractTest {
     void invalidDatalogThrowsMiniGrafException() throws Exception {
         try (MiniGrafDb db = Minigraf.openInMemory()) {
             assertThrows(MiniGrafException.class, () -> db.execute("(query [:find"));
+        }
+    }
+
+    @Test
+    void incomingRefsFromPackagedJar() throws Exception {
+        String target = "82958a33-8334-5ef8-ae38-de39ce3fab69";
+        String source = "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee";
+        try (MiniGrafDb db = Minigraf.openInMemory(); MiniGrafWriteTransaction tx = db.beginWrite()) {
+            tx.execute("(transact [[#uuid \"" + source + "\" :edge #uuid \"" + target + "\"] [:alias :edge :target]])");
+            IncomingRefs.Exhausted exhausted = (IncomingRefs.Exhausted) tx.incomingRefs(target, 0, 10);
+            assertEquals(IncomingRefBudget.LINKS, exhausted.getBudget());
+            assertEquals(1L, exhausted.getRecordsExamined());
+            IncomingRefs.Complete complete = (IncomingRefs.Complete) tx.incomingRefs(target, 1, 10);
+            assertEquals(1, complete.getLinks().size());
+            IncomingRef link = complete.getLinks().get(0);
+            assertTrue(source.equals(link.getSource()), "canonical source UUID");
+            assertEquals(":edge", link.getAttribute());
+            assertEquals(1L, complete.getRecordsExamined());
+            tx.commit();
         }
     }
 }
