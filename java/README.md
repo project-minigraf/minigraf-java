@@ -268,8 +268,8 @@ db.registerAggregate("product", () -> new MiniGrafAccumulator() {
 
 A write transaction stages several `transact`, `retract` and `query` statements, with
 queries seeing what it staged, and then commits them as one transaction or rolls them
-back (minigraf#824). First in the release built on core v3.0.0 (core commit
-`32d71ce0`).
+back (minigraf#824). Available in the pinned, unreleased v3 core (commit
+`353bd58b`), which also provides incoming references.
 
 ```kotlin
 val db = MiniGrafDb.open("bank.graph")
