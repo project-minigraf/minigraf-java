@@ -2,13 +2,16 @@ package io.github.project_minigraf.minigraf
 
 import com.fasterxml.jackson.module.kotlin.jacksonObjectMapper
 import com.fasterxml.jackson.module.kotlin.readValue
+import org.junit.jupiter.api.Assertions.assertTimeoutPreemptively
 import org.junit.jupiter.api.Test
 import org.junit.jupiter.api.assertThrows
 import org.junit.jupiter.api.io.TempDir
 import java.nio.file.Path
+import java.time.Duration
 import kotlin.concurrent.thread
 import kotlin.test.assertEquals
 import kotlin.test.assertFalse
+import kotlin.test.assertTrue
 
 private val txMapper = jacksonObjectMapper()
 
@@ -162,5 +165,116 @@ class TransactionTest {
         tx.execute("(transact [[:carol :person/name \"Carol\"]])")
         tx.commit()
         assertEquals(listOf("Alice", "Bob", "Carol"), namesOf(db.execute(names)))
+    }
+
+    private val target = "82958a33-8334-5ef8-ae38-de39ce3fab69" // UUID of :target
+    private val source = "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee"
+    private val incomingSetup = """(transact [[#uuid "$source" :edge #uuid "$target"]
+        [#uuid "$source" :other #uuid "$target"] [:alias :edge :target]
+        [:text :edge "$target"] [:set :edge #{#uuid "$target"}]])"""
+
+    private fun complete(tx: MiniGrafWriteTransaction): IncomingRefs.Complete =
+        tx.incomingRefs(target.uppercase(), Long.MAX_VALUE, Long.MAX_VALUE) as IncomingRefs.Complete
+
+    private fun assertLinks(result: IncomingRefs.Complete) {
+        assertEquals(2, result.links.size)
+        assertTrue(result.links.all { it.source == source }, "canonical source UUIDs")
+        assertEquals(setOf(":edge", ":other"), result.links.map { it.attribute }.toSet())
+        assertTrue(result.recordsExamined >= 2)
+    }
+
+    @Test
+    fun incomingRefsTypedCompleteEmptyExhaustionAndRetry() {
+        Minigraf.openInMemory().use { db ->
+            db.beginWrite().use { tx ->
+                val empty = tx.incomingRefs(target, 0, 0) as IncomingRefs.Complete
+                assertTrue(empty.links.isEmpty())
+                assertEquals(0L, empty.recordsExamined)
+                tx.execute(incomingSetup)
+                assertLinks(complete(tx)) // Keyword, String and Set values are excluded.
+                val links = tx.incomingRefs(target, 1, 100) as IncomingRefs.Exhausted
+                assertEquals(IncomingRefBudget.LINKS, links.budget)
+                assertTrue(links.recordsExamined in 2L..100L)
+                val records = tx.incomingRefs(target, 2, 1) as IncomingRefs.Exhausted
+                assertEquals(IncomingRefBudget.RECORDS, records.budget)
+                assertEquals(1L, records.recordsExamined)
+                val zero = tx.incomingRefs(target, 0, 0) as IncomingRefs.Exhausted
+                assertEquals(IncomingRefBudget.RECORDS, zero.budget)
+                assertEquals(0L, zero.recordsExamined)
+                assertLinks(complete(tx))
+                tx.rollback()
+            }
+            db.beginWrite().use { tx -> assertTrue(complete(tx).links.isEmpty()) }
+        }
+    }
+
+    @Test
+    fun incomingRefsCommitReopenAndRollback() {
+        val path = dir.resolve("incoming.graph").toString()
+        Minigraf.open(path).use { db ->
+            db.beginWrite().use { tx ->
+                tx.execute(incomingSetup)
+                assertLinks(complete(tx))
+                tx.commit()
+                assertEquals("API-018", code(assertThrows<MiniGrafException.Api> {
+                    tx.incomingRefs(target, 2, 100)
+                }))
+            }
+            db.checkpoint()
+        }
+        Minigraf.open(path).use { db ->
+            db.beginWrite().use { tx ->
+                assertLinks(complete(tx))
+                tx.execute("""(retract [[#uuid "$source" :edge #uuid "$target"]])""")
+                assertEquals(listOf(":other"), complete(tx).links.map { it.attribute })
+                tx.rollback()
+                assertEquals("API-018", code(assertThrows<MiniGrafException.Api> {
+                    tx.incomingRefs("invalid", -1, -1)
+                })) // Finished is checked before arguments.
+            }
+            db.beginWrite().use { tx -> assertLinks(complete(tx)) }
+        }
+    }
+
+    @Test
+    fun incomingRefsInvalidArguments() {
+        Minigraf.openInMemory().use { db ->
+            db.beginWrite().use { tx ->
+                for ((id, links, records) in listOf(
+                    Triple("invalid", 1L, 1L), Triple(target, -1L, 1L), Triple(target, 1L, -1L),
+                )) {
+                    assertEquals("API-017", code(assertThrows<MiniGrafException.Api> {
+                        tx.incomingRefs(id, links, records)
+                    }))
+                }
+                assertTrue(complete(tx).links.isEmpty())
+            }
+        }
+    }
+
+    @Test
+    fun incomingRefsCallbackReentryIsInt001BeforeValidation() {
+        assertTimeoutPreemptively(Duration.ofSeconds(10)) {
+            Minigraf.openInMemory().use { db ->
+                db.execute("(transact [[:a :n 1]])")
+                db.beginWrite().use { tx ->
+                    val seen = mutableListOf<String>()
+                    db.registerPredicate("incoming?", object : MiniGrafPredicate {
+                        override fun test(value: MiniGrafValue): Boolean {
+                            for (id in listOf(target, "invalid")) {
+                                seen += code(assertThrows<MiniGrafException.Other> {
+                                    tx.incomingRefs(id, if (id == target) 2 else -1, 100)
+                                })
+                            }
+                            return true
+                        }
+                    })
+                    tx.execute("(query [:find ?n :where [?e :n ?n] [(incoming? ?n)]])")
+                    assertEquals(listOf("INT-001", "INT-001"), seen)
+                    assertTrue(complete(tx).links.isEmpty())
+                    tx.commit()
+                }
+            }
+        }
     }
 }

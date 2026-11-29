@@ -268,8 +268,8 @@ db.registerAggregate("product", () -> new MiniGrafAccumulator() {
 
 A write transaction stages several `transact`, `retract` and `query` statements, with
 queries seeing what it staged, and then commits them as one transaction or rolls them
-back (minigraf#824). First in the release built on core v3.0.0 (core commit
-`32d71ce0`).
+back (minigraf#824). Available in the pinned, unreleased v3 core (commit
+`353bd58b`), which also provides incoming references.
 
 ```kotlin
 val db = MiniGrafDb.open("bank.graph")
@@ -303,19 +303,68 @@ try (MiniGrafWriteTransaction tx = db.beginWriteWith(Minigraf.txOptions().chunkF
   `{"ok":true}`. A statement that fails stages nothing and leaves the transaction open.
   There are no cursors or prepared queries inside a transaction.
 - `tx.commit()` applies everything as one transaction; a commit that fails rolls back.
-  `tx.rollback()` discards it. Either way it is finished: `execute` and `commit` then
+  `tx.rollback()` discards it. Either way it is finished: `execute`, `incomingRefs` and `commit` then
   throw API-018, and `rollback` does nothing.
 - Commit is always explicit. `close()` (and `use { }`, try-with-resources) frees the transaction
   and rolls it back unless it committed; after `close()` the object cannot be used. The
   garbage collector may never free an abandoned one, so do not rely on it.
 - An open transaction holds the database's write lock until it finishes, so end every
   transaction explicitly or through `use { }` or try-with-resources. On the thread that began it, database
-  calls (`execute`, `query`, `prepare`, `factLog`, `checkpoint`, another `beginWrite`, prepared queries) fail with INT-001, and so do user functions its statements run. A user function that calls the transaction it runs in (`execute`, `commit`, `rollback`) gets INT-001 too. On
+  calls (`execute`, `query`, `prepare`, `factLog`, `checkpoint`, another `beginWrite`, prepared queries) fail with INT-001, and so do user functions its statements run. A user function that calls the transaction it runs in (`execute`, `incomingRefs`, `commit`, `rollback`) gets INT-001 too. On
   other threads, writes and begins wait until it ends; queries read the committed
   state. Use a transaction on the thread that began it: a thread that uses one it did
   not begin and then writes through the database waits on that transaction.
 - Rules registered inside a transaction stay registered after a rollback.
 - The transaction keeps its database open until it is closed.
+
+### Incoming references (v3)
+
+`tx.incomingRefs(target: String, maxLinks: Long, maxRecords: Long)` discovers all
+live incoming scalar references in the current write view, including earlier
+statements in the transaction. It stages nothing and may be retried after either
+outcome. Require `IncomingRefs.Complete` before staging deletes. Exhaustion has
+**no partial link list**, and is distinct from a complete result with no links.
+
+```java
+try (MiniGrafWriteTransaction tx = db.beginWrite()) {
+    IncomingRefs result = tx.incomingRefs("82958a33-8334-5ef8-ae38-de39ce3fab69", 100L, 10_000L);
+    if (result instanceof IncomingRefs.Complete) {
+        IncomingRefs.Complete complete = (IncomingRefs.Complete) result;
+        for (IncomingRef link : complete.getLinks()) {
+            String source = link.getSource();       // canonical UUID string
+            String attribute = link.getAttribute();
+            // Use the complete set to plan any deletes in this transaction.
+        }
+        long examined = complete.getRecordsExamined();
+    } else if (result instanceof IncomingRefs.Exhausted) {
+        IncomingRefs.Exhausted exhausted = (IncomingRefs.Exhausted) result;
+        IncomingRefBudget budget = exhausted.getBudget(); // LINKS or RECORDS
+        long examined = exhausted.getRecordsExamined();
+        // Retry with larger budgets or abandon the delete.
+    }
+}
+```
+
+Use `import io.github.project_minigraf.minigraf.*;` for these types. Kotlin uses
+`when (result)` with `is IncomingRefs.Complete` / `is IncomingRefs.Exhausted`, and
+properties `links`, `source`, `attribute`, `budget`, and `recordsExamined`.
+
+- `maxLinks` caps distinct `(source, attribute)` pairs in a complete result.
+  `maxRecords` caps stored fact versions examined across all layers, including
+  superseded versions, retractions and lookahead. `recordsExamined` never exceeds
+  `maxRecords`, but may differ before and after a checkpoint for the same links.
+- Both budgets are nonnegative `Long` counts, and zero is a real limit. A zero
+  records budget can complete empty only when no record needs inspection. Limits
+  do not reserve memory up front. Result order is unspecified.
+- Only stored top-level Ref values count: Keywords (even aliases of the target),
+  Strings, references inside sets and rule-derived facts are excluded. The newest
+  assertion or retraction determines whether a link is live. Valid time is
+  ignored: future-dated and expired assertions are included.
+- An unknown target completes with no links. Invalid UUIDs, negative budgets and
+  counts that cannot fit the native platform are API-017. A committed or rolled
+  back transaction is API-018, checked before arguments. Callback reentry is
+  INT-001, checked before locking or validation, so it cannot block on itself.
+  Storage and decoding failures remain errors, never complete-empty or exhausted.
 
 ## Links
 

@@ -3,13 +3,16 @@ package io.github.project_minigraf.minigraf;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertThrows;
+import static org.junit.jupiter.api.Assertions.assertTimeoutPreemptively;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import java.io.File;
 import java.nio.file.Path;
+import java.time.Duration;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.UUID;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
@@ -153,5 +156,109 @@ class JavaInteropTest {
         String all = db.execute("(query [:find ?n :where [?e :name ?n]])");
         assertTrue(all.contains("Bob"), all);
         assertFalse(all.contains("Carol"), "try-with-resources rolls back unless committed");
+    }
+
+    private static final String TARGET = "82958a33-8334-5ef8-ae38-de39ce3fab69";
+    private static final String SOURCE = "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee";
+    private static final String INCOMING = "(transact [[#uuid \"" + SOURCE + "\" :edge #uuid \"" + TARGET
+            + "\"] [#uuid \"" + SOURCE + "\" :other #uuid \"" + TARGET + "\"] [:alias :edge :target]])";
+
+    private static void assertIncoming(MiniGrafWriteTransaction tx) throws Exception {
+        IncomingRefs result = tx.incomingRefs(TARGET.toUpperCase(java.util.Locale.ROOT), Long.MAX_VALUE, Long.MAX_VALUE);
+        assertTrue(result instanceof IncomingRefs.Complete);
+        IncomingRefs.Complete complete = (IncomingRefs.Complete) result;
+        assertEquals(2, complete.getLinks().size());
+        Set<String> attributes = new java.util.HashSet<>();
+        for (IncomingRef link : complete.getLinks()) {
+            assertTrue(SOURCE.equals(link.getSource()), "canonical source UUID");
+            attributes.add(link.getAttribute());
+        }
+        assertEquals(Set.of(":edge", ":other"), attributes);
+        assertTrue(complete.getRecordsExamined() >= 2);
+    }
+
+    @Test
+    void incomingRefsTypedOutcomesAndRetryFromJava() throws Exception {
+        try (MiniGrafDb db = Minigraf.openInMemory(); MiniGrafWriteTransaction tx = db.beginWrite()) {
+            IncomingRefs.Complete empty = (IncomingRefs.Complete) tx.incomingRefs(TARGET, 0, 0);
+            assertTrue(empty.getLinks().isEmpty());
+            assertEquals(0L, empty.getRecordsExamined());
+            tx.execute(INCOMING);
+            assertIncoming(tx); // A same-spelling Keyword is excluded.
+            IncomingRefs.Exhausted links = (IncomingRefs.Exhausted) tx.incomingRefs(TARGET, 1, 100);
+            assertEquals(IncomingRefBudget.LINKS, links.getBudget());
+            assertTrue(links.getRecordsExamined() >= 2 && links.getRecordsExamined() <= 100);
+            IncomingRefs.Exhausted records = (IncomingRefs.Exhausted) tx.incomingRefs(TARGET, 2, 1);
+            assertEquals(IncomingRefBudget.RECORDS, records.getBudget());
+            assertEquals(1L, records.getRecordsExamined());
+            assertIncoming(tx);
+        }
+    }
+
+    @Test
+    void incomingRefsCommitReopenRollbackAndFinishedFromJava() throws Exception {
+        String path = dir.resolve("incoming.graph").toString();
+        try (MiniGrafDb db = Minigraf.open(path)) {
+            try (MiniGrafWriteTransaction tx = db.beginWrite()) {
+                tx.execute(INCOMING);
+                assertIncoming(tx);
+                tx.commit();
+                MiniGrafException e = assertThrows(MiniGrafException.Api.class, () -> tx.incomingRefs(TARGET, 2, 100));
+                assertTrue(Minigraf.errorMessage(e).startsWith("[API-018]"));
+            }
+            db.checkpoint();
+        }
+        try (MiniGrafDb db = Minigraf.open(path)) {
+            try (MiniGrafWriteTransaction tx = db.beginWrite()) {
+                assertIncoming(tx);
+                tx.execute("(retract [[#uuid \"" + SOURCE + "\" :edge #uuid \"" + TARGET + "\"]])");
+                IncomingRefs.Complete remaining = (IncomingRefs.Complete) tx.incomingRefs(TARGET, 2, 100);
+                assertEquals(1, remaining.getLinks().size());
+                assertEquals(":other", remaining.getLinks().get(0).getAttribute());
+                tx.rollback();
+                MiniGrafException e = assertThrows(MiniGrafException.Api.class, () -> tx.incomingRefs("invalid", -1, -1));
+                assertTrue(Minigraf.errorMessage(e).startsWith("[API-018]"));
+            }
+            try (MiniGrafWriteTransaction tx = db.beginWrite()) {
+                assertIncoming(tx);
+            }
+        }
+    }
+
+    @Test
+    void incomingRefsInvalidArgumentsFromJava() throws Exception {
+        try (MiniGrafDb db = Minigraf.openInMemory(); MiniGrafWriteTransaction tx = db.beginWrite()) {
+            for (long[] budgets : new long[][] {{-1, 1}, {1, -1}}) {
+                MiniGrafException e = assertThrows(MiniGrafException.Api.class,
+                        () -> tx.incomingRefs(TARGET, budgets[0], budgets[1]));
+                assertTrue(Minigraf.errorMessage(e).startsWith("[API-017]"));
+            }
+            MiniGrafException e = assertThrows(MiniGrafException.Api.class, () -> tx.incomingRefs("invalid", 1, 1));
+            assertTrue(Minigraf.errorMessage(e).startsWith("[API-017]"));
+            assertTrue(tx.isOpen());
+        }
+    }
+
+    @Test
+    void incomingRefsCallbackReentryFromJava() {
+        assertTimeoutPreemptively(Duration.ofSeconds(10), () -> {
+            try (MiniGrafDb db = Minigraf.openInMemory()) {
+                db.execute("(transact [[:a :n 1]])");
+                try (MiniGrafWriteTransaction tx = db.beginWrite()) {
+                    List<String> seen = new ArrayList<>();
+                    db.registerPredicate("incoming?", v -> {
+                        for (String target : List.of(TARGET, "invalid")) {
+                            MiniGrafException e = assertThrows(MiniGrafException.Other.class,
+                                    () -> tx.incomingRefs(target, target.equals(TARGET) ? 2 : -1, 100));
+                            seen.add(Minigraf.errorMessage(e).substring(1, 8));
+                        }
+                        return true;
+                    });
+                    tx.execute("(query [:find ?n :where [?e :n ?n] [(incoming? ?n)]])");
+                    assertEquals(List.of("INT-001", "INT-001"), seen);
+                    tx.commit();
+                }
+            }
+        });
     }
 }
