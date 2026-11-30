@@ -82,10 +82,53 @@ cd java
 
 ## Cascade release
 
-This repo receives a `core-release` repository_dispatch from the minigraf monorepo
-cascade whenever a new version of the `minigraf` core crate is published. The release
-workflow pins the new version, commits, tags, builds native libraries for all supported
-platforms, and publishes the fat JAR to Maven Central.
+The core cascade sends `core-release` with `client_payload.version` set to a full
+tag such as `v3.0.0-alpha` or `v2.0.13`. After the branch move, the default-branch
+workflow selects `main` for 3.x and the existing `v2.x` for 2.x, and updates only
+that source branch. Missing branches and unsupported versions fail; Java's stale
+pre-move `main` is never a source line. Production recovery must use the default
+branch's workflow definition.
+
+The workflow prepares an exact crates.io dependency, preserves its features, and
+checks the locked build graph before building. It tests the source line, seven
+native libraries, reproducible JAR and six consumer environments (including
+Alpine) before creating the immutable tag. Maven keeps the full SemVer spelling:
+`io.github.project-minigraf:minigraf-jvm:3.0.0-alpha`, with JNA 5.14.0 unchanged.
+The 3.x generated bindings use `io.github.project_minigraf.minigraf`; 2.x uses
+`uniffi.minigraf_ffi`. README installation versions are stamped on the selected
+line. Consumers assert the selected Maven version, then run that line's contracts.
+
+Retry with `gh workflow run release.yml --ref main -f version=<full-tag>` after the
+move. Never delete or move a release tag. Recovery authenticates the original
+tested artifacts and their run evidence, retained for 90 days, and compares public
+Maven bytes and checksums. Matching pending or published Central deployments are
+recognized and are not submitted again. Java and Android share the namespace;
+unindexed deployments are re-read up to 20 times, 15 seconds apart (plus request
+time). Only an identified different coordinate is ignored. An unresolved deployment,
+even if it disappears from later reads, fails closed with its ID after the bound;
+retry later after checking Central Portal. API errors fail immediately, never as absence.
+Missing evidence or conflicting bytes fail closed. Any required rebuild, including
+the final signed publication bundle's unsigned files, must match the original digests. Every successful retry ends with
+an exact-version registry consumer test; failures retain `release-broken` reporting.
+
+A matching `FAILED` deployment stops recovery with its ID before downloading files.
+Inspect that deployment's validation errors in Central Portal and preserve its
+files if requesting Sonatype support. Automation never drops it or resubmits it.
+An operator may remove only the confirmed failed, unpublished deployment after
+resolving its cause, following [Sonatype's recovery guidance](https://central.sonatype.org/publish/publish-portal-api/#publish-or-drop-the-deployment),
+then retry the same tag using the retained tested artifacts. Never remove public
+artifacts or change the tested unsigned bytes to force recovery; a required byte
+change needs a separately tested release. An identified `FAILED` deployment for
+the other artifact is ignored. A user-managed `VALIDATED` deployment may still
+need its original manual publish action.
+
+Before the move, manually dispatch the proposed workflow ref with
+`rehearsal=true`, `version=v3.0.0-alpha`, `source_alias=v3` and `candidate=<full-core-SHA>`.
+For 2.x use `version=v2.0.12`, `source_alias=v2.x`, and no candidate. Rehearsals
+always prepare anew, carry source commits in Git bundles, and record workflow,
+source, dependency, artifact and consumer evidence. They push no refs and skip
+tagging, publishing and issue reporting. The 3.x candidate is recorded as Git
+source with its actual crate version, not as a released alpha crate.
 
 ## License
 

@@ -16,6 +16,14 @@ on:
         required: false
         type: string
         default: ''
+      report-failure:
+        required: false
+        type: boolean
+        default: true
+      tag:
+        required: false
+        type: string
+        default: ''
   workflow_dispatch:
     inputs:
       version:
@@ -31,6 +39,9 @@ on:
 permissions:
   contents: read
   issues: write
+
+env:
+  GRADLE_USER_HOME: ${{ github.workspace }}/.gradle-user-home
 
 jobs:
   wait:
@@ -67,11 +78,22 @@ jobs:
     steps:
       - name: Install bash and curl
         if: matrix.container
-        run: apk add --no-cache bash curl
+        run: apk add --no-cache bash curl git python3 && ln -sf /usr/bin/python3 /usr/bin/python
 
       - uses: actions/checkout@v4
         with:
+          ref: ${{ github.workflow_sha }}
+          path: W
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
           ref: ${{ inputs.ref }}
+          path: source
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        if: ${{ !matrix.container }}
+        with:
+          python-version: '3.11'
 
       - uses: actions/setup-java@v4
         if: ${{ !matrix.container }}
@@ -81,12 +103,16 @@ jobs:
 
       - name: Run consumer test
         shell: bash
-        run: bash consumer-test/run.sh registry ${{ inputs.version }}
+        env:
+          VERSION: ${{ inputs.version }}
+          LEG: ${{ matrix.name }}
+          CONSUMER_MODE: registry
+        run: python W/.github/java_release.py consumer
 
   report:
     name: Report broken release
     needs: [wait, verify]
-    if: failure()
+    if: failure() && (github.event_name == 'workflow_dispatch' || inputs.report-failure)
     runs-on: ubuntu-latest
     steps:
       - name: Open or update the release-broken issue
