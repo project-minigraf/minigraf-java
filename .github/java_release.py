@@ -419,7 +419,7 @@ def locked_command(source, args, capture=False):
 
 
 def gradle(source, project, tasks, capture=False):
-    return locked_command(source, ['bash', str((source / 'java/gradlew').resolve()),
+    return locked_command(source, ['bash', 'java/gradlew',
                           '--no-daemon', '-I', str(INIT), '-p', project, *tasks], capture)
 
 
