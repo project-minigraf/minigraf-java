@@ -9,11 +9,15 @@ binding_revision=${BINDING_REVISION:-$(git rev-parse HEAD)}
 export CARGO_BUILD_JOBS=${CARGO_BUILD_JOBS:-8}
 test ! -e .cargo/config.toml
 mkdir -p .cargo bench/manual/build/evidence
+# The core pin is a git revision before a release and the exact crates.io
+# version after it (core #937/#929). Patch both sources: Cargo ignores the
+# unused one, and the check below fails if neither replaced the pin.
 python3 - "$core_dir" <<'PY'
 import json, pathlib, sys
+path = 'minigraf = { path = ' + json.dumps(sys.argv[1]) + ' }\n'
 pathlib.Path('.cargo/config.toml').write_text(
-    '[patch."https://github.com/project-minigraf/minigraf"]\n'
-    'minigraf = { path = ' + json.dumps(sys.argv[1]) + ' }\n')
+    '[patch."https://github.com/project-minigraf/minigraf"]\n' + path +
+    '\n[patch.crates-io]\n' + path)
 PY
 cargo update -p minigraf
 cargo metadata --format-version 1 > bench/manual/build/evidence/cargo-metadata.json
