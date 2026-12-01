@@ -1,0 +1,15 @@
+allprojects {
+    tasks.register('releaseRuntimeVersions') {
+        doLast {
+            configurations.runtimeClasspath.incoming.resolutionResult.allComponents.each { component ->
+                def id = component.moduleVersion
+                if (id?.group == 'io.github.project-minigraf' && id.name == 'minigraf-jvm') {
+                    println "MINIGRAF_RESOLVED=${id.version}"
+                }
+                if (id?.group == 'net.java.dev.jna' && id.name == 'jna') {
+                    println "JNA_RESOLVED=${id.version}"
+                }
+            }
+        }
+    }
+}
