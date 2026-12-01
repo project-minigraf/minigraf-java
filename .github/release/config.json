@@ -1,0 +1,12 @@
+{
+  "core_url": "https://github.com/project-minigraf/minigraf",
+  "package": "minigraf-jvm",
+  "platforms": [
+    "linux-x86_64",
+    "linux-aarch64",
+    "macos",
+    "windows-x86_64",
+    "windows-aarch64",
+    "alpine"
+  ]
+}
