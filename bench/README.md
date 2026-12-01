@@ -33,7 +33,7 @@ Only a successful process exit, teardown and complete validated stream produce
 the 14 `ok:` lines. Existing output directories or metric/provenance files fail;
 archive/remove a previous run's outputs explicitly before another invocation.
 The core workflow owns upload/audit and pins the Ubuntu 24.04 testbed. See its
-[`docs/BINDING_BENCHMARKS.md`](https://github.com/project-minigraf/minigraf/blob/v3/docs/BINDING_BENCHMARKS.md)
+[`docs/BINDING_BENCHMARKS.md`](https://github.com/project-minigraf/minigraf/blob/main/docs/BINDING_BENCHMARKS.md)
 for the authoritative IDs, timing boundaries and provenance schema.
 
 Tests (also run by the existing PR Java job after building the binding JAR):
