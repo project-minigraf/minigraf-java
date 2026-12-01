@@ -49,11 +49,12 @@ ARGS+=("-PminigrafVersion=$VERSION")
 gradle() { "$ROOT/java/gradlew" -p "$HERE" --no-daemon "${ARGS[@]}" "$@"; }
 
 # The resolved dependency is the version under test, and its pom brings JNA.
-DEPS="$(gradle -q dependencies --configuration runtimeClasspath)"
-echo "$DEPS"
-grep -q "io.github.project-minigraf:minigraf-jvm:$VERSION\b" <<<"$DEPS" \
-  || { echo "::error::minigraf-jvm:$VERSION is not on the runtime classpath"; exit 1; }
-grep -q "net.java.dev.jna:jna:" <<<"$DEPS" \
+RESOLVED="$(gradle -q -I "$HERE/resolved-version.gradle" releaseRuntimeVersions)"
+echo "$RESOLVED"
+ACTUAL="$(sed -n 's/^MINIGRAF_RESOLVED=//p' <<<"$RESOLVED")"
+[ "$ACTUAL" = "$VERSION" ] \
+  || { echo "::error::minigraf-jvm: requested $VERSION, resolved $ACTUAL"; exit 1; }
+grep -q '^JNA_RESOLVED=.' <<<"$RESOLVED" \
   || { echo "::error::minigraf-jvm does not bring JNA"; exit 1; }
 
 gradle test
