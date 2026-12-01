@@ -317,15 +317,18 @@ class FailureReporting(unittest.TestCase):
                         self.assertEqual(actual, expected)
 
 class EvidenceRecovery(unittest.TestCase):
-    def fixture(self):
+    def fixture(self, files=None):
         from test_release import Recovery
         fixture = Recovery()
         fixture.setUp()
-        identity = dict(fixture.identity, artifacts={'one.jar': hashlib.sha256(b'wheel').hexdigest()})
+        files = files or {'one.jar': b'wheel'}
+        identity = dict(fixture.identity, **release.version('v3.0.0-alpha'),
+                        artifacts={name: hashlib.sha256(data).hexdigest() for name, data in files.items()})
         archive = io.BytesIO()
         with zipfile.ZipFile(archive, 'w') as out:
             out.writestr('release.json', json.dumps(identity))
-            out.writestr('dist/one.jar', b'wheel')
+            for name, data in files.items():
+                out.writestr('dist/' + name, data)
         digest = hashlib.sha256(archive.getvalue()).hexdigest()
         pointer = {'identity': identity, 'artifact_id': 99, 'artifact_digest': digest, 'prepared_sha': 'c' * 40}
         artifact = dict(fixture.artifact, digest='sha256:' + digest)
@@ -377,6 +380,104 @@ class EvidenceRecovery(unittest.TestCase):
             with self.subTest(change=change), tempfile.TemporaryDirectory() as tmp, patch('urllib.request.urlopen', side_effect=response):
                 with self.assertRaisesRegex(release.ReleaseError, 'recovery-conflict'):
                     pipeline.restore(pointer, 'owner/repo', 'main', Path(tmp))
+
+class PublicationRecovery(unittest.TestCase):
+    def setUp(self):
+        credentials = patch.dict(os.environ, CENTRAL_TOKEN_USERNAME='user', CENTRAL_TOKEN_PASSWORD='password')
+        credentials.start()
+        self.addCleanup(credentials.stop)
+
+    def fixture(self, state='matching'):
+        from urllib.error import HTTPError
+        version = '3.0.0-alpha'
+        files = {name: name.encode() for name in pipeline.publication_names(version)}
+        pointer, responses = EvidenceRecovery().fixture(files)
+        plan = dict(pointer['identity'], default_branch='main')
+        responses['/repos/owner/repo/git/ref/tags/' + plan['tag']] = {
+            'object': {'type': 'tag', 'sha': 'e' * 40}}
+        responses['/repos/owner/repo/git/tags/' + 'e' * 40] = {
+            'object': {'type': 'commit', 'sha': plan['prepared_sha']}, 'message': json.dumps(pointer)}
+        if state == 'unauthenticated':
+            responses['/repos/owner/repo/actions/runs/123']['event'] = 'pull_request'
+        self.reads = []
+        def response(request, **kwargs):
+            self.assertEqual(request.get_method(), 'GET')
+            url = request.full_url
+            self.reads.append(url)
+            if url.startswith('https://api.github.com'):
+                value = responses[url.removeprefix('https://api.github.com')]
+                return io.BytesIO(value if isinstance(value, bytes) else json.dumps(value).encode())
+            if url.startswith('https://central.sonatype.com/'):
+                error = HTTPError(url, 503, 'Portal unavailable', {}, None)
+                self.addCleanup(error.close)
+                raise error
+            base = f'https://repo.maven.apache.org/maven2/{pipeline.GROUP_PATH}/{version}/'
+            self.assertTrue(url.startswith(base), url)
+            name = url.removeprefix(base).removesuffix('.sha256')
+            if state == 'missing' or state == 'partial' and name == next(iter(files)):
+                error = HTTPError(url, 404, 'missing', {}, None)
+                self.addCleanup(error.close)
+                raise error
+            data = b'conflict' if state == 'conflict' else files[name]
+            return io.BytesIO(hashlib.sha256(data).hexdigest().encode() if url.endswith('.sha256') else data)
+        return plan, response
+
+    def test_exact_public_files_skip_unavailable_portal(self):
+        plan, response = self.fixture()
+        with tempfile.TemporaryDirectory() as tmp, patch('urllib.request.urlopen', side_effect=response), \
+                patch('subprocess.run', side_effect=AssertionError('unexpected build or upload')):
+            target = Path(tmp)
+            self.assertEqual(pipeline.publication_files(plan, target), 'published')
+            self.assertEqual(json.loads((target / 'publication.json').read_text()),
+                             {'decision': 'published', 'deployments': []})
+        self.assertEqual([url for url in self.reads if 'central.sonatype.com' in url], [])
+
+    def test_public_digest_conflict_fails_before_portal_lookup(self):
+        plan, response = self.fixture('conflict')
+        with tempfile.TemporaryDirectory() as tmp, patch('urllib.request.urlopen', side_effect=response), \
+                patch('subprocess.run', side_effect=AssertionError('unexpected build or upload')):
+            with self.assertRaisesRegex(ReleaseError, 'recovery-conflict.*minigraf-'):
+                pipeline.publication_files(plan, Path(tmp))
+            self.assertFalse((Path(tmp) / 'publication.json').exists())
+        self.assertEqual([url for url in self.reads if 'central.sonatype.com' in url], [])
+
+    def test_exact_public_files_still_require_authenticated_originals(self):
+        plan, response = self.fixture('unauthenticated')
+        with tempfile.TemporaryDirectory() as tmp, patch('urllib.request.urlopen', side_effect=response):
+            with self.assertRaisesRegex(ReleaseError, 'recovery-conflict'):
+                pipeline.publication_files(plan, Path(tmp))
+        self.assertEqual([url for url in self.reads if not url.startswith('https://api.github.com')], [])
+
+    def test_missing_or_partial_publication_still_requires_portal(self):
+        for state in ['missing', 'partial']:
+            with self.subTest(state=state):
+                plan, response = self.fixture(state)
+                with tempfile.TemporaryDirectory() as tmp, patch('urllib.request.urlopen', side_effect=response):
+                    with self.assertRaisesRegex(ReleaseError, '503'):
+                        pipeline.publication_files(plan, Path(tmp))
+
+    def test_published_plan_skips_later_workflow_build_and_upload_steps(self):
+        import sys
+        plan, response = self.fixture()
+        with tempfile.TemporaryDirectory() as tmp, patch('urllib.request.urlopen', side_effect=response), \
+                patch('subprocess.run', side_effect=AssertionError('unexpected build or upload')):
+            root = Path(tmp)
+            storage.write_json(root / 'prepared/plan.json', plan)
+            with patch.dict(os.environ, GITHUB_OUTPUT=str(root / 'output')), patch.object(sys, 'argv', [
+                    'java_release.py', '--prepared', str(root / 'prepared'), '--evidence', str(root / 'evidence'), 'publish-plan']):
+                pipeline.main()
+            self.assertEqual((root / 'output').read_text(), 'upload=false\n')
+            workflow = Path(__file__).with_name('workflows').joinpath('release.yml').read_text()
+            publish = workflow.split('\n  publish:\n', 1)[1].split('\n  verify-published:', 1)[0]
+            after_plan = publish.split('run: python W/.github/java_release.py publish-plan', 1)[1]
+            enabled = []
+            for step in re.split(r'^      - ', after_plan, flags=re.MULTILINE)[1:]:
+                condition = re.search(r'^\s*if: (.+)$', step, re.MULTILINE)
+                if condition is None or eval(condition[1].replace('steps.reconcile.outputs.upload', repr('false')), {'__builtins__': {}}):
+                    enabled.append(step.splitlines()[0])
+            self.assertEqual(enabled, [])
+        self.assertEqual([url for url in self.reads if 'central.sonatype.com' in url], [])
+
 
 class CargoResolution(unittest.TestCase):
     def test_unplanned_guard_accepts_both_source_lines(self):

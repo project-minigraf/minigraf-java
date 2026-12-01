@@ -527,7 +527,8 @@ def publication_files(plan, target):
             raise ReleaseError(f'recovery-conflict: original {key} differs for {plan["tag"]}')
     expected = original['artifacts']
     published = maven_files(plan['semver'], expected)
-    deployments = central_deployments(plan['semver'], expected)
+    missing = release.reconcile(expected, expected, published)
+    deployments = central_deployments(plan['semver'], expected) if missing else []
     decision = central_decision(expected, published, deployments)
     storage.write_json(target / 'publication.json', dict(decision=decision, deployments=deployments))
     return decision

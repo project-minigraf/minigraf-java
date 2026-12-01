@@ -101,17 +101,19 @@ line. Consumers assert the selected Maven version, then run that line's contract
 Retry with `gh workflow run release.yml --ref main -f version=<full-tag>` after the
 move. Never delete or move a release tag. Recovery authenticates the original
 tested artifacts and their run evidence, retained for 90 days, and compares public
-Maven bytes and checksums. Matching pending or published Central deployments are
-recognized and are not submitted again. Java and Android share the namespace;
-unindexed deployments are re-read up to 20 times, 15 seconds apart (plus request
-time). Only an identified different coordinate is ignored. An unresolved deployment,
+Maven bytes and checksums. A complete exact public match skips Portal queries,
+rebuilds and uploads. For missing or partial publication, matching pending or
+published Central deployments are recognized and are not submitted again.
+The Portal lookup shares Java and Android's namespace; unindexed deployments are
+re-read up to 20 times, 15 seconds apart (plus request time). Only an identified different coordinate is ignored. An unresolved deployment,
 even if it disappears from later reads, fails closed with its ID after the bound;
 retry later after checking Central Portal. API errors fail immediately, never as absence.
 Missing evidence or conflicting bytes fail closed. Any required rebuild, including
 the final signed publication bundle's unsigned files, must match the original digests. Every successful retry ends with
 an exact-version registry consumer test; failures retain `release-broken` reporting.
 
-A matching `FAILED` deployment stops recovery with its ID before downloading files.
+When public files are missing or incomplete, a matching `FAILED` deployment stops
+recovery with its ID before downloading deployment files.
 Inspect that deployment's validation errors in Central Portal and preserve its
 files if requesting Sonatype support. Automation never drops it or resubmits it.
 An operator may remove only the confirmed failed, unpublished deployment after
