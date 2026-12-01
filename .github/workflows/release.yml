@@ -6,243 +6,342 @@ on:
   workflow_dispatch:
     inputs:
       version:
-        description: 'Version tag (e.g. v1.2.0)'
+        description: Full core tag (e.g. v3.0.0-alpha or v2.0.13)
         required: true
+        type: string
+      rehearsal:
+        description: Build and test without changing public refs or packages
+        type: boolean
+        default: false
+      source_alias:
+        description: Rehearsal only; physical source branch before the move (v3 or v2.x)
+        type: string
+        default: ''
+      candidate:
+        description: Rehearsal only; exact 40-character core SHA for the 3.x line
+        type: string
+        default: ''
+
+permissions:
+  contents: read
+  actions: read
+
+concurrency:
+  group: binding-release-${{ github.event.client_payload.version || inputs.version }}
+  cancel-in-progress: false
+
+env:
+  GIT_CONFIG_COUNT: '2'
+  GIT_CONFIG_KEY_0: core.autocrlf
+  GIT_CONFIG_VALUE_0: 'false'
+  GIT_CONFIG_KEY_1: core.eol
+  GIT_CONFIG_VALUE_1: lf
 
 jobs:
   prepare:
-    name: Pin version, commit, tag
+    name: Validate route and prepare source
     runs-on: ubuntu-latest
     outputs:
-      tag: ${{ steps.ver.outputs.tag }}
-      semver: ${{ steps.ver.outputs.semver }}
-      sha: ${{ steps.commit.outputs.sha }}
-      base: ${{ steps.base.outputs.branch }}
+      attempt: ${{ steps.plan.outputs.attempt }}
+      tag: ${{ steps.plan.outputs.tag }}
+      semver: ${{ steps.plan.outputs.semver }}
+      source_sha: ${{ steps.plan.outputs.source_sha }}
+      prepared_sha: ${{ steps.prepare.outputs.prepared_sha }}
+      rehearsal: ${{ steps.plan.outputs.rehearsal }}
+      resume: ${{ steps.plan.outputs.resume }}
     steps:
       - uses: actions/checkout@v4
         with:
-          token: ${{ secrets.MINIGRAF_RELEASE_TOKEN }}
-
-      - id: ver
-        run: |
-          V="${{ github.event.client_payload.version || github.event.inputs.version }}"
-          echo "tag=$V" >> "$GITHUB_OUTPUT"
-          echo "semver=${V#v}" >> "$GITHUB_OUTPUT"
-
-      # Releases build from main, except when a maintenance branch v<major>.x
-      # exists for the dispatched version's major (e.g. v2.x for a 2.0.3 core
-      # patch after main has moved to v3). This keeps breaking changes on main
-      # out of patch releases of an older line.
-      - name: Select base branch
-        id: base
+          ref: ${{ github.workflow_sha }}
+          path: W
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - name: Validate version and production entry point before selecting source
+        id: plan
         env:
-          SEMVER: ${{ steps.ver.outputs.semver }}
-        run: |
-          MAJOR="${SEMVER%%.*}"
-          MAINT="v$MAJOR.x"
-          if git ls-remote --exit-code --heads origin "$MAINT" >/dev/null; then
-            git fetch origin "$MAINT"
-            git checkout -B "$MAINT" FETCH_HEAD
-            BRANCH="$MAINT"
-          else
-            PINNED=$(sed -n 's/^minigraf = "=\{0,1\}\([0-9]*\)\..*/\1/p' Cargo.toml)
-            if [ -n "$PINNED" ] && [ "$PINNED" -gt "$MAJOR" ]; then
-              echo "::error::main is on minigraf $PINNED.x but $SEMVER was dispatched and there is no $MAINT branch. Create $MAINT from the last $MAJOR.x release tag and re-run."
-              exit 1
-            fi
-            BRANCH=main
-          fi
-          echo "Releasing $SEMVER from $BRANCH"
-          echo "branch=$BRANCH" >> "$GITHUB_OUTPUT"
-
+          GH_TOKEN: ${{ github.token }}
+        run: python W/.github/java_release.py plan
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ steps.plan.outputs.checkout_sha }}
+          fetch-depth: 0
+          path: source
+          persist-credentials: false
       - uses: dtolnay/rust-toolchain@stable
+      - name: Convert dependency or authenticate original release
+        id: prepare
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python W/.github/java_release.py prepare
+      - if: always() && steps.plan.outcome == 'success'
+        uses: actions/upload-artifact@v4
+        with:
+          name: prepared-${{ steps.plan.outputs.attempt }}
+          path: |
+            prepared/plan.json
+            prepared/source.bundle
+          if-no-files-found: error
+          retention-days: 90
 
-      - name: Wait for minigraf ${{ steps.ver.outputs.semver }} on crates.io
-        run: |
-          SEMVER="${{ steps.ver.outputs.semver }}"
-          echo "Waiting for minigraf@$SEMVER on crates.io..."
-          for i in $(seq 1 20); do
-            STATUS=$(curl -s "https://crates.io/api/v1/crates/minigraf/$SEMVER" \
-              -H "User-Agent: minigraf-binding/1.0" | python3 -c \
-              "import sys,json; d=json.load(sys.stdin); print(d.get('version',{}).get('num',''))" 2>/dev/null || echo "")
-            if [ "$STATUS" = "$SEMVER" ]; then
-              echo "minigraf@$SEMVER is live (attempt $i)"
-              exit 0
-            fi
-            echo "Attempt $i/20: not yet available, waiting 15s..."
-            sleep 15
-          done
-          echo "ERROR: minigraf@$SEMVER not found on crates.io after 5 minutes" >&2
-          exit 1
-      - name: Pin minigraf version in Cargo.toml
-        run: |
-          sed -i 's/^minigraf = "[^"]*"/minigraf = "=${{ steps.ver.outputs.semver }}"/' Cargo.toml
-          sed -i 's/\(minigraf = {[^}]*version = \"\)[^\"]*/\1=${{ steps.ver.outputs.semver }}/' Cargo.toml
-
-      - name: Update Cargo.lock
-        run: cargo update --precise "${{ steps.ver.outputs.semver }}" minigraf
-
-      - name: Stamp the version in the README install snippets
-        run: |
-          for f in README.md java/README.md; do
-            sed -i -e 's/\(minigraf-jvm:\)[^"]*"/\1${{ steps.ver.outputs.semver }}"/' \
-                   -e 's|<version>[^<]*</version>|<version>${{ steps.ver.outputs.semver }}</version>|' "$f"
-          done
-
-      # Push the pin commit to a throwaway branch only. The tag and the base
-      # branch are updated by the tag job, after the test job has passed on this commit.
-      - name: Commit and push release branch
-        id: commit
-        run: |
-          git config user.name "github-actions[bot]"
-          git config user.email "github-actions[bot]@users.noreply.github.com"
-          git add Cargo.toml Cargo.lock README.md java/README.md
-          if ! git diff --cached --quiet; then
-            git commit -m "chore: release ${{ steps.ver.outputs.tag }}"
-          else
-            echo "Cargo.toml already pinned, skipping commit"
-          fi
-          echo "sha=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
-          git push --force origin "HEAD:refs/heads/release/${{ steps.ver.outputs.tag }}"
-
-  # Run this binding's test suite against the exact pinned core version, and
-  # build every native from that commit, before anything becomes visible: no
-  # tag, no base-branch update, no publish until it passes. The natives are uploaded
-  # as artifacts of this run and picked up by assemble-and-publish.
   test:
-    name: Test pinned release
+    name: Test prepared release
     needs: prepare
+    if: needs.prepare.outputs.resume != 'true'
     uses: ./.github/workflows/ci.yml
     with:
-      ref: ${{ needs.prepare.outputs.sha }}
-      # The jar is built and consumer-tested here at the release version;
-      # publish rebuilds it from the same commit and checks it matches.
+      ref: ${{ needs.prepare.outputs.source_sha }}
       version: ${{ needs.prepare.outputs.semver }}
+      prepared-artifact: prepared-${{ needs.prepare.outputs.attempt }}
+      artifact-suffix: ${{ needs.prepare.outputs.attempt }}
 
-  tag:
-    name: Push tag and update ${{ needs.prepare.outputs.base }}
+  seal:
+    name: Seal tested release
     needs: [prepare, test]
+    if: needs.prepare.outputs.rehearsal != 'true' && needs.prepare.outputs.resume != 'true'
     runs-on: ubuntu-latest
+    outputs:
+      artifact_id: ${{ steps.save.outputs.artifact-id }}
+      artifact_digest: ${{ steps.save.outputs.artifact-digest }}
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: ${{ needs.prepare.outputs.sha }}
-          token: ${{ secrets.MINIGRAF_RELEASE_TOKEN }}
-          # Parent commit (= base branch) so git can verify the push is a fast-forward.
-          fetch-depth: 2
-
-      - name: Push tag, fast-forward base branch, delete release branch
-        env:
-          TAG: ${{ needs.prepare.outputs.tag }}
-          SHA: ${{ needs.prepare.outputs.sha }}
-          BASE: ${{ needs.prepare.outputs.base }}
-        run: |
-          EXISTING=$(git ls-remote origin "refs/tags/$TAG" | cut -f1)
-          if [ -z "$EXISTING" ]; then
-            REFS=("$SHA:refs/heads/$BASE" "$SHA:refs/tags/$TAG")
-          elif [ "$EXISTING" = "$SHA" ]; then
-            echo "Tag $TAG already points at $SHA, skipping tag push"
-            REFS=("$SHA:refs/heads/$BASE")
-          else
-            echo "::error::Tag $TAG already exists at $EXISTING, but the tested commit is $SHA. Delete the tag and re-run to release the tested commit."
-            exit 1
-          fi
-          # Atomic: the base branch and the tag move together or not at all.
-          # Rejected if the branch moved during the release; re-run to re-pin.
-          git push --atomic origin "${REFS[@]}"
-          git push origin --delete "release/$TAG" \
-            || echo "::warning::Could not delete branch release/$TAG"
-
-  assemble-and-publish:
-    name: Assemble fat JAR and publish to Maven Central
-    needs: [prepare, test, tag]
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v4
+          ref: ${{ github.workflow_sha }}
+          path: W
+          persist-credentials: false
+      - uses: actions/setup-python@v5
         with:
-          ref: ${{ needs.prepare.outputs.tag }}
-
-      - uses: dtolnay/rust-toolchain@stable
-
-      - uses: actions/setup-java@v4
-        with:
-          java-version: '17'
-          distribution: 'temurin'
-
-      - name: Download all natives
-        uses: actions/download-artifact@v4
-        with:
-          pattern: native-*
-          path: natives-staging
-          merge-multiple: false
-
-      - name: Copy natives into resources
-        run: |
-          RESOURCES=java/src/main/resources/natives
-          # <rust target>:<resource dir>; must match NativeLoader.resolve().
-          for pair in \
-              x86_64-unknown-linux-gnu:linux/x86_64 \
-              aarch64-unknown-linux-gnu:linux/aarch64 \
-              x86_64-unknown-linux-musl:linux-musl/x86_64 \
-              aarch64-unknown-linux-musl:linux-musl/aarch64 \
-              universal2:macos/universal \
-              x86_64-pc-windows-msvc:windows/x86_64 \
-              aarch64-pc-windows-msvc:windows/aarch64; do
-            target="${pair%%:*}"; dir="${pair#*:}"
-            mkdir -p "$RESOURCES/$dir"
-            cp natives-staging/native-$target/* "$RESOURCES/$dir/"
-          done
-          find "$RESOURCES" -type f | sort
-
-      - name: Build Rust library for bindgen
-        run: cargo build --release
-
+          python-version: '3.11'
       - uses: actions/download-artifact@v4
         with:
-          name: dist-jar
-          path: tested
+          github-token: ${{ github.token }}
+          name: prepared-${{ needs.prepare.outputs.attempt }}
+          path: prepared
+      - uses: actions/download-artifact@v4
+        with:
+          github-token: ${{ github.token }}
+          name: dist-jar-${{ needs.prepare.outputs.attempt }}
+          path: dist
+          merge-multiple: true
+      - uses: actions/download-artifact@v4
+        with:
+          github-token: ${{ github.token }}
+          pattern: consumer-${{ needs.prepare.outputs.attempt }}-*
+          path: receipts
+          merge-multiple: true
+      - uses: actions/download-artifact@v4
+        with:
+          github-token: ${{ github.token }}
+          pattern: provenance-${{ needs.prepare.outputs.attempt }}-*
+          path: receipts
+          merge-multiple: true
+      - run: python W/.github/java_release.py seal
+      - uses: actions/upload-artifact@v4
+        id: save
+        with:
+          name: tested-${{ needs.prepare.outputs.tag }}-${{ github.run_attempt }}
+          path: evidence/
+          if-no-files-found: error
+          retention-days: 90
 
-      # nmcp publishes from the Gradle publication, so the jars are rebuilt
-      # here from the tag (the tested commit) and must be byte-identical to
-      # the ones the consumer test ran. package.yml checks on every PR that
-      # the build is reproducible.
-      - name: Rebuild and compare with the tested jars
-        working-directory: java
+  tag:
+    name: Publish immutable tag
+    needs: [prepare, test, seal]
+    if: >-
+      always() && !cancelled() && needs.prepare.result == 'success' &&
+      needs.prepare.outputs.rehearsal != 'true' &&
+      (needs.prepare.outputs.resume == 'true' ||
+       (needs.test.result == 'success' && needs.seal.result == 'success'))
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      actions: read
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.workflow_sha }}
+          path: W
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.prepare.outputs.source_sha }}
+          fetch-depth: 0
+          path: source
+          token: ${{ secrets.MINIGRAF_RELEASE_TOKEN }}
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - uses: actions/download-artifact@v4
+        with:
+          github-token: ${{ github.token }}
+          name: prepared-${{ needs.prepare.outputs.attempt }}
+          path: prepared
+      - if: needs.prepare.outputs.resume != 'true'
+        run: python W/.github/java_release.py materialize
+      - if: needs.prepare.outputs.resume != 'true'
+        uses: actions/download-artifact@v4
+        with:
+          github-token: ${{ github.token }}
+          artifact-ids: ${{ needs.seal.outputs.artifact_id }}
+          merge-multiple: true
+          path: evidence
+      - name: Fast-forward the selected branch and create its immutable tag atomically
         env:
-          RELEASE_VERSION: ${{ needs.prepare.outputs.semver }}
-        run: |
-          ./gradlew --no-daemon generateKotlinBindings publishReleasePublicationToDistRepository
-          DIR=io/github/project-minigraf/minigraf-jvm/$RELEASE_VERSION
-          # Same files, then same bytes. Signing is off in this step; the
-          # publish step adds only the .asc signatures.
-          diff <(ls "../tested/$DIR") <(ls "build/m2/$DIR") \
-            || { echo "::error::the rebuild publishes a different set of files"; exit 1; }
-          for f in ../tested/$DIR/*; do
-            case "$f" in *.md5|*.sha1|*.sha256|*.sha512) continue ;; esac
-            cmp "$f" "build/m2/$DIR/$(basename "$f")" \
-              || { echo "::error::$(basename "$f") differs from the tested artifact"; exit 1; }
-          done
-          echo "Rebuilt artifacts are identical to the tested ones"
+          GH_TOKEN: ${{ github.token }}
+          ARTIFACT_ID: ${{ needs.seal.outputs.artifact_id }}
+          ARTIFACT_DIGEST: ${{ needs.seal.outputs.artifact_digest }}
+        run: python W/.github/java_release.py tag
 
-      - name: Publish to Maven Central
-        working-directory: java
+  publish:
+    name: Reconcile Maven Central deployment
+    needs: [prepare, tag]
+    if: >-
+      always() && !cancelled() && needs.prepare.result == 'success' && needs.tag.result == 'success' &&
+      needs.prepare.outputs.rehearsal != 'true'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      actions: read
+    env:
+      GRADLE_USER_HOME: ${{ github.workspace }}/.gradle-user-home
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.workflow_sha }}
+          path: W
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - uses: actions/download-artifact@v4
+        with:
+          github-token: ${{ github.token }}
+          name: prepared-${{ needs.prepare.outputs.attempt }}
+          path: prepared
+      - name: Authenticate original artifacts and recognize Central deployments
+        id: reconcile
+        env:
+          GH_TOKEN: ${{ github.token }}
+          CENTRAL_TOKEN_USERNAME: ${{ secrets.CENTRAL_TOKEN_USERNAME }}
+          CENTRAL_TOKEN_PASSWORD: ${{ secrets.CENTRAL_TOKEN_PASSWORD }}
+        run: python W/.github/java_release.py publish-plan
+      - uses: actions/checkout@v4
+        if: steps.reconcile.outputs.upload == 'true'
+        with:
+          ref: ${{ needs.prepare.outputs.prepared_sha }}
+          path: source
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+        if: steps.reconcile.outputs.upload == 'true'
+      - uses: actions/setup-java@v4
+        if: steps.reconcile.outputs.upload == 'true'
+        with:
+          java-version: '17'
+          distribution: temurin
+      - if: steps.reconcile.outputs.upload == 'true'
+        run: python W/.github/java_release.py guard
+      - name: Rebuild and compare every unsigned publication file
+        if: steps.reconcile.outputs.upload == 'true'
+        run: python W/.github/java_release.py rebuild
+      - name: Recheck Central, sign, compare the upload bundle, and publish
+        if: steps.reconcile.outputs.upload == 'true'
         env:
           CENTRAL_TOKEN_USERNAME: ${{ secrets.CENTRAL_TOKEN_USERNAME }}
           CENTRAL_TOKEN_PASSWORD: ${{ secrets.CENTRAL_TOKEN_PASSWORD }}
           GPG_SIGNING_KEY: ${{ secrets.GPG_SIGNING_KEY }}
           GPG_SIGNING_PASSWORD: ${{ secrets.GPG_SIGNING_PASSWORD }}
-          RELEASE_VERSION: ${{ needs.prepare.outputs.semver }}
-        run: ./gradlew publishAllPublicationsToCentralPortal
+        run: python W/.github/java_release.py publish
 
-  # Installs the published version from Maven Central and runs the consumer
-  # test; on failure the run fails and a release-broken issue is opened.
   verify-published:
-    name: Verify the published jar
-    needs: [prepare, assemble-and-publish]
+    name: Verify the published JAR
+    needs: [prepare, publish]
+    if: >-
+      always() && !cancelled() && needs.prepare.result == 'success' && needs.publish.result == 'success' &&
+      needs.prepare.outputs.rehearsal != 'true'
     permissions:
       contents: read
       issues: write
     uses: ./.github/workflows/verify-published.yml
     with:
       version: ${{ needs.prepare.outputs.semver }}
-      ref: ${{ needs.prepare.outputs.tag }}
+      tag: ${{ needs.prepare.outputs.tag }}
+      ref: ${{ needs.prepare.outputs.prepared_sha }}
+      report-failure: false
+
+  rehearsal-summary:
+    name: Record rehearsal evidence
+    needs: [prepare, test]
+    if: always() && needs.prepare.outputs.rehearsal == 'true'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.workflow_sha }}
+          path: W
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - uses: actions/download-artifact@v4
+        with:
+          github-token: ${{ github.token }}
+          name: prepared-${{ needs.prepare.outputs.attempt }}
+          path: prepared
+      - uses: actions/download-artifact@v4
+        with:
+          github-token: ${{ github.token }}
+          name: dist-jar-${{ needs.prepare.outputs.attempt }}
+          path: dist
+          merge-multiple: true
+      - uses: actions/download-artifact@v4
+        with:
+          github-token: ${{ github.token }}
+          pattern: consumer-${{ needs.prepare.outputs.attempt }}-*
+          path: receipts
+          merge-multiple: true
+      - uses: actions/download-artifact@v4
+        with:
+          github-token: ${{ github.token }}
+          pattern: provenance-${{ needs.prepare.outputs.attempt }}-*
+          path: receipts
+          merge-multiple: true
+      - if: needs.test.result == 'success'
+        run: python W/.github/java_release.py seal
+      - run: python W/.github/java_release.py summary
+      - uses: actions/upload-artifact@v4
+        with:
+          name: rehearsal-${{ github.run_attempt }}
+          path: evidence/
+          if-no-files-found: error
+          retention-days: 90
+
+  report:
+    name: Report failed production release
+    needs: [prepare, test, seal, tag, publish, verify-published]
+    if: >
+      failure() && needs.prepare.outputs.rehearsal == 'false' &&
+      (needs.publish.result == 'failure' || needs.verify-published.result == 'failure' ||
+      needs.prepare.outputs.resume == 'true')
+    runs-on: ubuntu-latest
+    permissions:
+      issues: write
+    steps:
+      - env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          TAG: ${{ needs.prepare.outputs.tag }}
+          VERSION: ${{ needs.prepare.outputs.semver }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          gh label create release-broken --repo "$REPO" --color B60205 \
+            --description "A release requires recovery" --force
+          TITLE="Release $TAG / Maven $VERSION failed"
+          BODY="Release or exact-version consumer verification failed. Run: $RUN_URL. Retry without deleting the tag."
+          NUMBER=$(gh issue list --repo "$REPO" --label release-broken --state open \
+            --search "\"$VERSION\" in:title" --json number -q '.[0].number')
+          if [ -n "$NUMBER" ]; then
+            gh issue comment "$NUMBER" --repo "$REPO" --body "$BODY"
+          else
+            gh issue create --repo "$REPO" --title "$TITLE" --label release-broken --body "$BODY"
+          fi

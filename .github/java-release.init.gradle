@@ -1,0 +1,46 @@
+import groovy.json.JsonSlurper
+import java.security.MessageDigest
+import java.util.zip.ZipFile
+
+allprojects {
+    tasks.withType(Exec).configureEach {
+        doFirst {
+            if (commandLine[0] == 'cargo' && !commandLine.contains('--locked')) {
+                commandLine(commandLine + ['--locked'])
+            }
+        }
+    }
+    tasks.register('releaseRuntimeVersions') {
+        doLast {
+            configurations.runtimeClasspath.incoming.resolutionResult.allComponents.each { component ->
+                def id = component.moduleVersion
+                if (id?.group == 'io.github.project-minigraf' && id.name == 'minigraf-jvm') {
+                    println "MINIGRAF_RESOLVED=${id.version}"
+                }
+                if (id?.group == 'net.java.dev.jna' && id.name == 'jna') {
+                    println "JNA_RESOLVED=${id.version}"
+                }
+            }
+        }
+    }
+    tasks.configureEach { task ->
+        if (task.class.name.startsWith('nmcp.NmcpPublishTask')) {
+            doFirst {
+                def evidence = System.getenv('TESTED_RELEASE_IDENTITY')
+                if (!evidence) throw new GradleException('Missing original tested release identity')
+                def expected = new JsonSlurper().parse(new File(evidence)).artifacts
+                def actual = [:]
+                new ZipFile(task.inputFile.get().asFile).withCloseable { zip ->
+                    zip.entries().each { entry ->
+                        if (entry.name.endsWith('.jar') || entry.name.endsWith('.pom') || entry.name.endsWith('.module')) {
+                            def name = entry.name.tokenize('/').last()
+                            if (actual.containsKey(name)) throw new GradleException("Duplicate publication file: $name")
+                            actual[name] = MessageDigest.getInstance('SHA-256').digest(zip.getInputStream(entry).bytes).encodeHex().toString()
+                        }
+                    }
+                }
+                if (actual != expected) throw new GradleException('recovery-conflict: Central bundle differs from tested artifacts')
+            }
+        }
+    }
+}

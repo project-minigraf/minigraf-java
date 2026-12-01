@@ -2,8 +2,9 @@ name: CI
 
 on:
   push:
-    branches: [main, v3, 'v*.x']
+    branches: [main, v2.x, v3]
   pull_request:
+    branches: [main, v2.x, v3]
   workflow_call:
     inputs:
       ref:
@@ -17,7 +18,45 @@ on:
         type: string
         default: '0.0.0-ci'
 
+      prepared-artifact:
+        required: false
+        type: string
+        default: ''
+      artifact-suffix:
+        required: false
+        type: string
+        default: ''
+
+permissions:
+  contents: read
+  actions: read
+
+env:
+  GIT_CONFIG_COUNT: '2'
+  GIT_CONFIG_KEY_0: core.autocrlf
+  GIT_CONFIG_VALUE_0: 'false'
+  GIT_CONFIG_KEY_1: core.eol
+  GIT_CONFIG_VALUE_1: lf
+  GRADLE_USER_HOME: ${{ github.workspace }}/.gradle-user-home
+
 jobs:
+  release-fixtures:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.workflow_sha }}
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - run: python -m unittest discover -s .github/release -v
+      - uses: actions/setup-java@v4
+        with:
+          java-version: '17'
+          distribution: temurin
+      - run: python -m unittest discover -s .github -p 'test_java_*.py' -v
+
   rust-test:
     name: Rust tests (${{ matrix.os }})
     runs-on: ${{ matrix.os }}
@@ -28,91 +67,81 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
+          ref: ${{ github.workflow_sha }}
+          path: W
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
           ref: ${{ inputs.ref }}
+          path: source
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - if: inputs.prepared-artifact != ''
+        uses: actions/download-artifact@v4
+        with:
+          github-token: ${{ github.token }}
+          name: ${{ inputs.prepared-artifact }}
+          path: prepared
+      - if: inputs.prepared-artifact != ''
+        shell: bash
+        run: python W/.github/java_release.py materialize
       - uses: dtolnay/rust-toolchain@stable
-      - run: cargo test
+      - run: python W/.github/java_release.py guard
+      - run: python W/.github/java_release.py run cargo test --locked
 
   java-test:
-    name: Java tests
+    name: Java tests (${{ matrix.name }})
     runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v4
-        with:
-          ref: ${{ inputs.ref }}
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: actions/setup-java@v4
-        with:
-          java-version: '17'
-          distribution: 'temurin'
-      - name: Build Rust library (release)
-        run: cargo build --release
-      - name: Generate Kotlin bindings + copy local native
-        working-directory: java
-        run: ./gradlew generateKotlinBindings copyLocalNative
-      - name: Run tests
-        working-directory: java
-        run: ./gradlew test
-
-      - name: Benchmark oracle and nightly adapter tests
-        if: hashFiles('bench/nightly.sh') != ''
-        run: |
-          bash java/gradlew -p java jar
-          bash java/gradlew -p bench/manual test
-          python3 -I -m unittest discover -s bench/tests -v
-
-  # Runs the Java tests on musl libc, so NativeLoader's musl detection and the
-  # linux-musl native are exercised at runtime rather than only built.
-  java-test-alpine:
-    name: Java tests (Alpine / musl)
-    runs-on: ubuntu-latest
-    container: eclipse-temurin:17-jdk-alpine
+    container: ${{ matrix.container }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - {name: glibc}
+          - {name: alpine, container: 'eclipse-temurin:17-jdk-alpine'}
     env:
-      # musl defaults to crt-static, under which rustc drops the cdylib output.
-      RUSTFLAGS: -C target-feature=-crt-static
+      RUSTFLAGS: ${{ matrix.container && '-C target-feature=-crt-static' || '' }}
     steps:
-      - name: Install build dependencies
-        run: apk add --no-cache bash curl gcc git musl-dev
-
+      - if: matrix.container
+        run: apk add --no-cache bash curl gcc git musl-dev python3 && ln -sf /usr/bin/python3 /usr/bin/python
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.workflow_sha }}
+          path: W
+          persist-credentials: false
       - uses: actions/checkout@v4
         with:
           ref: ${{ inputs.ref }}
-
-      # release.yml runs this workflow from main against the pinned commit, which
-      # for a v2.x core patch is on the v2.x branch. v2.x predates musl support
-      # (no musl detection in copyLocalNative or NativeLoader), so there is
-      # nothing to test on Alpine there.
-      - name: Check musl support in tested commit
-        id: musl
-        run: |
-          if grep -q 'ld-musl' java/build.gradle.kts; then
-            echo "supported=true" >> "$GITHUB_OUTPUT"
-          else
-            echo "::notice::Tested commit has no musl support; skipping Alpine tests."
-            echo "supported=false" >> "$GITHUB_OUTPUT"
-          fi
-
-      - name: Install Rust
-        if: steps.musl.outputs.supported == 'true'
+          path: source
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        if: ${{ !matrix.container }}
+        with:
+          python-version: '3.11'
+      - if: inputs.prepared-artifact != ''
+        uses: actions/download-artifact@v4
+        with:
+          github-token: ${{ github.token }}
+          name: ${{ inputs.prepared-artifact }}
+          path: prepared
+      - if: inputs.prepared-artifact != ''
+        shell: bash
+        run: python W/.github/java_release.py materialize
+      - uses: dtolnay/rust-toolchain@stable
+        if: ${{ !matrix.container }}
+      - if: matrix.container
         run: |
           curl -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal
           echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
-
-      - name: Build Rust library (release)
-        if: steps.musl.outputs.supported == 'true'
-        run: cargo build --release
-
-      - name: Generate Kotlin bindings + copy local native
-        if: steps.musl.outputs.supported == 'true'
-        working-directory: java
-        run: |
-          ./gradlew generateKotlinBindings copyLocalNative
-          # Fails if musl detection sent the native to the glibc directory.
-          test -f src/main/resources/natives/linux-musl/x86_64/libminigraf_ffi.so
-
-      - name: Run tests
-        if: steps.musl.outputs.supported == 'true'
-        working-directory: java
-        run: ./gradlew test
+      - uses: actions/setup-java@v4
+        if: ${{ !matrix.container }}
+        with:
+          java-version: '17'
+          distribution: temurin
+      - run: python W/.github/java_release.py guard
+      - run: python W/.github/java_release.py java-test
 
   # Builds every native and the fat JAR, as the release publishes them.
   # release.yml calls this workflow, so the jar is built and consumer-tested at
@@ -123,6 +152,8 @@ jobs:
     with:
       ref: ${{ inputs.ref }}
       version: ${{ inputs.version || '0.0.0-ci' }}
+      prepared-artifact: ${{ inputs.prepared-artifact || '' }}
+      artifact-suffix: ${{ inputs.artifact-suffix || '' }}
 
   # A Gradle project that depends on the built jar by Maven coordinates runs
   # the README quick start (Kotlin) and the consumer contract (Java) on every
@@ -147,11 +178,31 @@ jobs:
     steps:
       - name: Install bash and curl
         if: matrix.container
-        run: apk add --no-cache bash curl
+        run: apk add --no-cache bash curl git python3 && ln -sf /usr/bin/python3 /usr/bin/python
 
       - uses: actions/checkout@v4
         with:
+          ref: ${{ github.workflow_sha }}
+          path: W
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
           ref: ${{ inputs.ref }}
+          path: source
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        if: ${{ !matrix.container }}
+        with:
+          python-version: '3.11'
+      - if: inputs.prepared-artifact != ''
+        uses: actions/download-artifact@v4
+        with:
+          github-token: ${{ github.token }}
+          name: ${{ inputs.prepared-artifact }}
+          path: prepared
+      - if: inputs.prepared-artifact != ''
+        shell: bash
+        run: python W/.github/java_release.py materialize
 
       - uses: actions/setup-java@v4
         if: ${{ !matrix.container }}
@@ -161,20 +212,26 @@ jobs:
 
       - uses: actions/download-artifact@v4
         with:
-          name: dist-jar
-          path: dist-jar
+          name: dist-jar-${{ inputs.artifact-suffix || github.run_attempt }}
+          path: dist
 
-      - name: Run consumer test
+      - name: Run source line consumer with selected-version assertion
         shell: bash
-        run: bash consumer-test/run.sh local dist-jar ${{ inputs.version || '0.0.0-ci' }}
+        env:
+          VERSION: ${{ inputs.version || '0.0.0-ci' }}
+          LEG: ${{ matrix.name }}
+        run: python W/.github/java_release.py consumer
+      - if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: consumer-${{ inputs.artifact-suffix || github.run_attempt }}-${{ matrix.name }}
+          path: receipts/*.json
+          overwrite: true
+          if-no-files-found: error
 
-  # 2.0.x patch releases build the v2.x branch with main's workflows
-  # (release.yml selects the base branch). On a PR to main, package and
-  # consumer-test v2.x with this PR's workflows, so a workflow change that
-  # breaks the v2.x release fails here rather than at release time.
   package-v2x:
-    name: Package v2.x
-    if: github.event_name == 'pull_request' && github.base_ref == 'main'
+    name: Package v2.x with W
+    if: github.event_name == 'pull_request' && (github.base_ref == 'main' || github.base_ref == 'v3')
     uses: ./.github/workflows/package.yml
     with:
       ref: v2.x
@@ -182,23 +239,75 @@ jobs:
       artifact-prefix: v2x-
 
   consumer-v2x:
-    name: Consumer test v2.x (linux-x86_64)
+    name: Consumer test (${{ matrix.name }})
     needs: package-v2x
-    runs-on: ubuntu-latest
+    runs-on: ${{ matrix.os }}
+    container: ${{ matrix.container }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { name: linux-x86_64, os: ubuntu-latest, java: '17', distribution: temurin }
+          - { name: linux-aarch64, os: ubuntu-24.04-arm, java: '17', distribution: temurin }
+          - { name: macos, os: macos-15, java: '17', distribution: temurin }
+          - { name: windows-x86_64, os: windows-latest, java: '17', distribution: temurin }
+          # Temurin has no Windows arm64 build of 17.
+          - { name: windows-aarch64, os: windows-11-arm, java: '17', distribution: microsoft }
+          # The image brings its JDK; musl, so the linux-musl native is loaded.
+          - { name: alpine, os: ubuntu-latest, container: 'eclipse-temurin:17-jdk-alpine' }
     steps:
+      - name: Install bash and curl
+        if: matrix.container
+        run: apk add --no-cache bash curl git python3 && ln -sf /usr/bin/python3 /usr/bin/python
+
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.workflow_sha }}
+          path: W
+          persist-credentials: false
       - uses: actions/checkout@v4
         with:
           ref: v2.x
-      - uses: actions/setup-java@v4
+          path: source
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        if: ${{ !matrix.container }}
         with:
-          java-version: '17'
-          distribution: temurin
+          python-version: '3.11'
+      - if: inputs.prepared-artifact != ''
+        uses: actions/download-artifact@v4
+        with:
+          github-token: ${{ github.token }}
+          name: ${{ inputs.prepared-artifact }}
+          path: prepared
+      - if: inputs.prepared-artifact != ''
+        shell: bash
+        run: python W/.github/java_release.py materialize
+
+      - uses: actions/setup-java@v4
+        if: ${{ !matrix.container }}
+        with:
+          java-version: ${{ matrix.java }}
+          distribution: ${{ matrix.distribution }}
+
       - uses: actions/download-artifact@v4
         with:
-          name: v2x-dist-jar
-          path: dist-jar
-      - name: Run consumer test
-        run: bash consumer-test/run.sh local dist-jar 0.0.0-ci
+          name: v2x-dist-jar-${{ inputs.artifact-suffix || github.run_attempt }}
+          path: dist
+
+      - name: Run source line consumer with selected-version assertion
+        shell: bash
+        env:
+          VERSION: ${{ inputs.version || '0.0.0-ci' }}
+          LEG: ${{ matrix.name }}
+        run: python W/.github/java_release.py consumer
+      - if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: v2x-consumer-${{ inputs.artifact-suffix || github.run_attempt }}-${{ matrix.name }}
+          path: receipts/*.json
+          overwrite: true
+          if-no-files-found: error
 
   readme-sync:
     name: README quick start matches the consumer test
@@ -206,5 +315,25 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
+          ref: ${{ github.workflow_sha }}
+          path: W
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
           ref: ${{ inputs.ref }}
-      - run: python3 -I consumer-test/readme_sync.py README.md consumer-test/src/test/kotlin/QuickstartTest.kt
+          path: source
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - if: inputs.prepared-artifact != ''
+        uses: actions/download-artifact@v4
+        with:
+          github-token: ${{ github.token }}
+          name: ${{ inputs.prepared-artifact }}
+          path: prepared
+      - if: inputs.prepared-artifact != ''
+        shell: bash
+        run: python W/.github/java_release.py materialize
+      - working-directory: source
+        run: python -I consumer-test/readme_sync.py README.md consumer-test/src/test/kotlin/QuickstartTest.kt
