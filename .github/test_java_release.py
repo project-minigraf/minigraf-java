@@ -5,6 +5,7 @@ import os
 from pathlib import Path
 import subprocess
 import tempfile
+from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 import zipfile
@@ -488,10 +489,12 @@ class JavaBuild(unittest.TestCase):
             for suffix in ['-sources.jar', '-javadoc.jar']:
                 (root / (base + suffix)).write_bytes(b'zip')
             path = root / (base + '.jar')
-            def jar(namespace, missing=False):
+            def jar(namespace, missing=False, manifest=None):
                 with zipfile.ZipFile(path, 'w') as z:
                     z.writestr(namespace + '/MiniGrafDb.class', '')
-                    z.writestr('META-INF/MANIFEST.MF', 'Implementation-Version: 0.0.0-ci\n')
+                    if manifest is None:
+                        manifest = 'Manifest-Version: 1.0\r\n' + ('Implementation-Version: 0.0.0-ci\r\n' if namespace == 'io/github/project_minigraf/minigraf' else '')
+                    z.writestr('META-INF/MANIFEST.MF', manifest)
                     for target, name in pipeline.NATIVES.items():
                         if not missing or target != 'x86_64-unknown-linux-musl':
                             z.writestr('natives/' + name, target)
@@ -500,6 +503,10 @@ class JavaBuild(unittest.TestCase):
                 pipeline.check_jar(root, version, ns)
                 with self.assertRaisesRegex(ReleaseError, 'namespace'):
                     pipeline.check_jar(root, version, 'wrong')
+                for manifest in ['Implementation-Version: wrong\n', 'Implementation-Version: 0.0.0-ci\nImplementation-Version: wrong\n'] + (['Manifest-Version: 1.0\n'] if ns == 'io/github/project_minigraf/minigraf' else []):
+                    jar(ns, manifest=manifest)
+                    with self.assertRaisesRegex(ReleaseError, 'Implementation-Version'):
+                        pipeline.check_jar(root, version, ns)
                 jar(ns, True)
                 with self.assertRaisesRegex(ReleaseError, 'natives'):
                     pipeline.check_jar(root, version, ns)
@@ -595,5 +602,109 @@ class JavaTestSequence(unittest.TestCase):
             self.assertEqual(gradle_tasks,[['generateKotlinBindings','copyLocalNative'],['test']])
 
 
+
+class CrossPlatformExecution(unittest.TestCase):
+    def test_windows_commands_use_the_path_selected_executable(self):
+        import sys
+        for tool in ['python', 'python3', 'bash', 'npm', 'npx', 'cargo', 'rustc', 'git', 'gh', 'maturin']:
+            resolved = 'C:/selected tools/' + tool + ('.cmd' if tool in {'npm', 'npx'} else '.exe')
+            def spawn(args, **kwargs):
+                if args[0] != resolved:
+                    raise FileNotFoundError('Windows selected an application-directory or System32 executable')
+                return subprocess.CompletedProcess(args, 0, 'selected PATH tool\n')
+            with self.subTest(tool=tool), patch.object(sys, 'platform', 'win32'), \
+                    patch('shutil.which', return_value=resolved), patch('subprocess.run', side_effect=spawn):
+                self.assertEqual(pipeline.command([tool, '--version'], capture=True), 'selected PATH tool')
+
+    def test_missing_windows_tool_fails_before_spawning(self):
+        import sys
+        with patch.object(sys, 'platform', 'win32'), patch('shutil.which', return_value=None), \
+                patch('subprocess.run', side_effect=AssertionError('must not spawn')):
+            with self.assertRaisesRegex(pipeline.ReleaseError, 'missing-tool'):
+                pipeline.command(['missing-tool'])
+
+    def test_materialize_accepts_git_crlf_but_rejects_content_changes(self):
+        import hashlib
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            source, prepared = root / 'source', root / 'prepared'
+            source.mkdir()
+            prepared.mkdir()
+            text = b'version = 4\n[[package]]\nname = "minigraf"\n'
+            plan = dict(prepared_sha='c' * 40, lock_digest=hashlib.sha256(text).hexdigest())
+            (prepared / 'plan.json').write_text(json.dumps(plan))
+            def spawn(args, **kwargs):
+                return subprocess.CompletedProcess(args, 0, 'c' * 40)
+            with patch('subprocess.run', side_effect=spawn):
+                (source / 'Cargo.lock').write_bytes(text.replace(b'\n', b'\r\n'))
+                pipeline.materialize(source, prepared)
+                for changed in [text.replace(b'minigraf', b'other'), text + b'\n', text.replace(b'\n', b'\r')]:
+                    (source / 'Cargo.lock').write_bytes(changed)
+                    with self.assertRaisesRegex(pipeline.ReleaseError, 'Cargo.lock'):
+                        pipeline.materialize(source, prepared)
+
+
 if __name__ == '__main__':
     unittest.main()
+
+
+class BenchmarkPlatforms(unittest.TestCase):
+    def test_benchmarks_require_glibc_x86_64_but_native_tests_always_run(self):
+        import sys
+        for target, system, machine, musl, supported in [
+                ('x86_64-unknown-linux-gnu', 'Linux', 'x86_64', False, True),
+                ('x86_64-unknown-linux-musl', 'Linux', 'x86_64', True, False),
+                ('aarch64-unknown-linux-gnu', 'Linux', 'aarch64', False, False),
+                ('aarch64-apple-darwin', 'Darwin', 'arm64', False, False),
+                ('x86_64-pc-windows-msvc', 'Windows', 'AMD64', False, False),
+                ('x86_64-unknown-linux-gnu', 'Linux', 'x86_64', True, False),
+                ('x86_64-unknown-linux-musl', 'Linux', 'x86_64', False, True)]:
+            with self.subTest(target=target), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                (root / 'Cargo.lock').write_text('lock')
+                contract = root / 'consumer-test/src/test/kotlin/QuickstartTest.kt'
+                contract.parent.mkdir(parents=True)
+                contract.write_text('import uniffi.minigraf_ffi.MiniGrafDb')
+                (root / 'bench').mkdir()
+                (root / 'bench/nightly.sh').touch()
+                native = root / 'java/src/main/resources/natives/linux-musl/x86_64/libminigraf_ffi.so'
+                native.parent.mkdir(parents=True)
+                native.touch()
+                calls = []
+                def spawn(args, **kwargs):
+                    calls.append(args)
+                    return subprocess.CompletedProcess(args, 0, 'host: ' + target)
+                with patch.object(sys, 'argv', ['java_release.py', '--source', str(root), 'java-test']), \
+                        patch('subprocess.run', side_effect=spawn), \
+                        patch('platform.uname', return_value=SimpleNamespace(system=system, machine=machine)), \
+                        patch.object(Path, 'glob', return_value=[Path('/lib/ld-musl-x86_64.so.1')] if musl else []):
+                    pipeline.main()
+                tasks = [(args[args.index('-p') + 1], args[args.index('-p') + 2:]) for args in calls if '-p' in args]
+                expected = [('java', ['generateKotlinBindings', 'copyLocalNative']), ('java', ['test'])]
+                if supported:
+                    expected += [('java', ['jar']), ('bench/manual', ['test'])]
+                self.assertEqual(tasks, expected)
+                self.assertEqual([args for args in calls if 'unittest' in args],
+                                 [[sys.executable, '-I', '-m', 'unittest', 'discover', '-s', 'bench/tests', '-v']]
+                                 if supported else [])
+
+
+class CheckoutEol(unittest.TestCase):
+    def test_workflow_checkout_ignores_runner_git_eol_settings(self):
+        import os
+        repo = Path(__file__).resolve().parents[1]
+        with tempfile.TemporaryDirectory() as tmp:
+            config = Path(tmp) / 'gitconfig'
+            config.write_text('[core]\n    autocrlf = true\n    eol = crlf\n')
+            for name in ['ci', 'package', 'release', 'verify-published']:
+                text = (repo / f'.github/workflows/{name}.yml').read_text()
+                match = re.search(r'^env:\n((?:  .*\n|\n)*)', text, re.MULTILINE)
+                settings = dict(line.strip().split(': ', 1) for line in match[1].splitlines()
+                                if line.strip().startswith('GIT_CONFIG_')) if match else {}
+                env = dict(os.environ, GIT_CONFIG_GLOBAL=str(config), GIT_CONFIG_NOSYSTEM='1',
+                           **{key: value.strip("'\"") for key, value in settings.items()})
+                for file in ['Cargo.lock', 'README.md', 'consumer-test/run.sh']:
+                    with self.subTest(workflow=name, file=file):
+                        blob = subprocess.check_output(['git', 'cat-file', 'blob', 'HEAD:' + file], cwd=repo)
+                        checkout = subprocess.check_output(['git', 'cat-file', '--filters', 'HEAD:' + file], cwd=repo, env=env)
+                        self.assertEqual(checkout, blob)
