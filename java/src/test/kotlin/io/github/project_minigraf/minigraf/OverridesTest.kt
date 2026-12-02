@@ -114,7 +114,7 @@ class OverridesTest {
 
     @Test
     fun settersDeriveNewQueries() {
-        // The setters are not gated: every override keyword is refused here.
+        // The setters work even when all overrides in query text are disabled.
         val db = reachDb("setters", Minigraf.options().allowOverrides())
         val cases = listOf<Triple<String, (MiniGrafPreparedQuery, Long) -> MiniGrafPreparedQuery, Pair<Long, String>>>(
             Triple(reach, { q, n -> q.withMaxDerivedFacts(n) }, 1L to "INT-020"),
