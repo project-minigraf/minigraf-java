@@ -3,9 +3,10 @@
 [![Maven Central](https://img.shields.io/maven-central/v/io.github.project-minigraf/minigraf-jvm.svg)](https://central.sonatype.com/artifact/io.github.project-minigraf/minigraf-jvm)
 [![License: MIT OR Apache-2.0](https://img.shields.io/badge/license-MIT%20OR%20Apache--2.0-blue.svg)](https://github.com/project-minigraf/minigraf#license)
 
-> Embedded bi-temporal graph database for Java/Kotlin — Datalog queries, time travel, fat JAR with embedded natives
+> Embedded bi-temporal graph database for Java and Kotlin
 
-Minigraf for Java and Kotlin on the desktop JVM. Fat JAR with embedded native libraries for Linux x86_64/aarch64, macOS universal2, and Windows x86_64. No Rust toolchain required.
+The JAR includes native libraries for Linux x86_64 and aarch64, macOS universal2,
+and Windows x86_64. You do not need a Rust toolchain to use it.
 
 ## Install
 

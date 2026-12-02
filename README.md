@@ -1,7 +1,7 @@
 # minigraf-java
 
-JVM binding for [Minigraf](https://github.com/project-minigraf/minigraf) — zero-config,
-single-file, embedded bi-temporal graph database with Datalog queries.
+Java and Kotlin bindings for [Minigraf](https://github.com/project-minigraf/minigraf).
+Run bi-temporal Datalog queries in an embedded, single-file graph database.
 
 ## Installation
 
