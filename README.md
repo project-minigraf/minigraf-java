@@ -1,15 +1,22 @@
 # minigraf-java
 
-JVM binding for [Minigraf](https://github.com/project-minigraf/minigraf) — zero-config,
-single-file, embedded bi-temporal graph database with Datalog queries.
+Java and Kotlin bindings for [Minigraf](https://github.com/project-minigraf/minigraf).
+Run bi-temporal Datalog queries in an embedded, single-file graph database.
 
 ## Installation
+
+This guide uses the 3.x API. For a working 2.x install and imports, follow the
+[stable guide](https://github.com/project-minigraf/minigraf-java/blob/v2.x/README.md).
+
+The 3.x examples require the exact version shown below in
+[Maven Central](https://central.sonatype.com/artifact/io.github.project-minigraf/minigraf-jvm).
+If it is not published yet, use the stable guide instead.
 
 ### Gradle (Kotlin DSL)
 
 ```kotlin
 dependencies {
-    implementation("io.github.project-minigraf:minigraf-jvm:2.0.8")
+    implementation("io.github.project-minigraf:minigraf-jvm:3.0.0-alpha")
 }
 ```
 
@@ -19,7 +26,7 @@ dependencies {
 <dependency>
     <groupId>io.github.project-minigraf</groupId>
     <artifactId>minigraf-jvm</artifactId>
-    <version>2.0.8</version>
+    <version>3.0.0-alpha</version>
 </dependency>
 ```
 
