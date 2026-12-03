@@ -64,13 +64,14 @@ db.beginWrite().use { tx ->
 ```
 
 Import `io.github.project_minigraf.minigraf.IncomingRefs` for this example.
-`maxLinks` bounds distinct `(source, attribute)` links; `maxRecords` bounds stored
-fact versions examined across all layers, including superseded and retracted
-versions. Both are nonnegative `Long` counts; zero is a real limit. Each outcome
-reports `recordsExamined`. Exhaustion has **no partial link list**: require
-`Complete` before deleting, and distinguish it from complete-empty.
+`maxLinks` limits the number of distinct `(source, attribute)` pairs.
+`maxRecords` limits how many stored fact versions the lookup examines across
+storage layers, including superseded and retracted versions. Both take
+nonnegative `Long` counts, and zero is a valid limit. Each outcome reports
+`recordsExamined`. Require `Complete` before deleting. A `Complete` result can
+contain no links; `Exhausted` never returns a partial list.
 
-The lookup reads earlier statements in this transaction and stages nothing. It
+The lookup sees earlier writes in this transaction without changing them. It
 returns only stored scalar Ref values, excluding Keywords, Strings, set members
 and rule-derived facts. Valid time is ignored, so future-dated and expired
 assertions are included; the newest assertion or retraction decides whether a
@@ -92,32 +93,41 @@ cd java
 The core cascade sends `core-release` with `client_payload.version` set to a full
 tag such as `v3.0.0-alpha` or `v2.0.13`. After the branch move, the default-branch
 workflow selects `main` for 3.x and the existing `v2.x` for 2.x, and updates only
-that source branch. Missing branches and unsupported versions fail; Java's stale
-pre-move `main` is never a source line. Production recovery must use the default
-branch's workflow definition.
+that branch. If the branch is missing or the version is unsupported, the
+workflow stops. Run production retries from the default branch so they use
+its workflow definition.
 
-The workflow prepares an exact crates.io dependency, preserves its features, and
-checks the locked build graph before building. It tests the source line, seven
-native libraries, reproducible JAR and six consumer environments (including
+The workflow pins the exact crates.io version, keeps the dependency's features,
+and checks the locked dependency graph before building. It tests the source
+branch, seven native libraries, reproducible JAR and six consumer environments (including
 Alpine) before creating the immutable tag. Maven keeps the full SemVer spelling:
 `io.github.project-minigraf:minigraf-jvm:3.0.0-alpha`, with JNA 5.14.0 unchanged.
 The 3.x generated bindings use `io.github.project_minigraf.minigraf`; 2.x uses
-`uniffi.minigraf_ffi`. README installation versions are stamped on the selected
-line. Consumers assert the selected Maven version, then run that line's contracts.
+`uniffi.minigraf_ffi`. The workflow sets the install versions in both READMEs for
+the selected release line. Each consumer verifies that it resolved the
+selected Maven version, then runs that line's contract tests.
 
-Retry with `gh workflow run release.yml --ref main -f version=<full-tag>` after the
-move. Never delete or move a release tag. Recovery authenticates the original
-tested artifacts and their run evidence, retained for 90 days, and compares public
-Maven bytes and checksums. A complete exact public match skips Portal queries,
-rebuilds and uploads. For missing or partial publication, matching pending or
-published Central deployments are recognized and are not submitted again.
-The Portal lookup shares Java and Android's namespace; unindexed deployments are
-re-read up to 20 times, 15 seconds apart (plus request time). Only an identified different coordinate is ignored. An unresolved deployment,
-even if it disappears from later reads, fails closed with its ID after the bound;
-retry later after checking Central Portal. API errors fail immediately, never as absence.
-Missing evidence or conflicting bytes fail closed. Any required rebuild, including
-the final signed publication bundle's unsigned files, must match the original digests. Every successful retry ends with
-an exact-version registry consumer test; failures retain `release-broken` reporting.
+Retry with `gh workflow run release.yml --ref main -f version=<full-tag>`.
+Never delete or move a release tag. The retry verifies the original tested
+artifacts and the records of that run, which are kept for 90 days. It compares
+public Maven files and checksums. If every public file matches exactly, it
+skips the Portal, rebuild, and upload. If public files are missing or incomplete,
+the retry recognizes a matching pending or published Central deployment and
+does not submit it again.
+
+Java and Android share a Portal namespace. The retry rechecks unindexed
+deployments up to 20 times, 15 seconds apart plus request time. It ignores a
+deployment only after identifying it as a different Maven coordinate. If a
+deployment is still unidentified after those checks, the retry stops and
+prints its ID, even if it vanished from later responses. Check Central Portal
+and retry later. A Portal API error stops the retry immediately; it does not
+mean a deployment is missing.
+
+Missing run records or conflicting bytes also stop the retry. Any rebuild
+must match the original checksums, including for the unsigned files in the
+final signed bundle. Every successful retry ends with a consumer test of the
+exact version from Maven Central. Failures are still reported as
+`release-broken`.
 
 When public files are missing or incomplete, a matching `FAILED` deployment stops
 recovery with its ID before downloading deployment files.
@@ -131,13 +141,16 @@ change needs a separately tested release. An identified `FAILED` deployment for
 the other artifact is ignored. A user-managed `VALIDATED` deployment may still
 need its original manual publish action.
 
-Before the move, manually dispatch the proposed workflow ref with
-`rehearsal=true`, `version=v3.0.0-alpha`, `source_alias=v3` and `candidate=<full-core-SHA>`.
-For 2.x use `version=v2.0.12`, `source_alias=v2.x`, and no candidate. Rehearsals
-always prepare anew, carry source commits in Git bundles, and record workflow,
-source, dependency, artifact and consumer evidence. They push no refs and skip
-tagging, publishing and issue reporting. The 3.x candidate is recorded as Git
-source with its actual crate version, not as a released alpha crate.
+Run rehearsals from `main` with `rehearsal=true`. For 3.x, use
+`version=v3.0.0-alpha` and `candidate=<full-core-SHA>`. For 2.x, use
+`version=v2.0.12` without a candidate. Leave `source_alias` unset on both lines;
+it was for rehearsals before the branch move.
+
+Each rehearsal prepares a new source commit, saves it in a Git bundle, and
+records the workflow and source commits, the dependency, artifact checksums,
+and consumer test results. It does not push refs, tag, publish, or file issues.
+For 3.x, the record identifies the candidate as a Git dependency and gives
+its actual crate version. It does not claim to use a published alpha crate.
 
 ## License
 
