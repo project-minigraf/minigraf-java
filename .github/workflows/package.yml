@@ -45,8 +45,8 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          # Linux targets use cargo-zigbuild to pin an old glibc floor (2.17)
-          # instead of the runner's, so RHEL 8, Debian 11 etc. can load them.
+          # Linux targets use cargo-zigbuild to target glibc 2.17 rather than the
+          # runner's version, so systems such as RHEL 8 and Debian 11 can load them.
           - os: ubuntu-latest
             target: x86_64-unknown-linux-gnu
             zig-target: x86_64-unknown-linux-gnu.2.17
