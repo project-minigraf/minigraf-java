@@ -21,6 +21,10 @@ target's binary and manifest together; a JAR-only retry reuses all seven native
 artifacts; a consumer-only retry downloads the existing distribution. Native and
 JAR downloads use `github-token` and the action's default current repository/run.
 
+Artifact reuse follows the workflow and artifact protocol that started the run.
+After changing that protocol, start a fresh run before testing partial reuse.
+Expired or deleted inputs require rebuilding the affected native outputs.
+
 ## Toolchain scope
 
 Mixed toolchain versions are acceptable for ordinary CI artifact reuse.
@@ -67,22 +71,3 @@ If a release tag already exists, follow the release workflow's authenticated
 resume/reconciliation path using its original tested evidence. Do not retag or
 replace the artifacts referenced by that release. Ordinary CI's permissive
 replacement policy does not apply to either release recovery path.
-
-## Acceptance and merge gate
-
-Local fixture checks cover the manifest protocol, binary-only release assembly,
-and workflow naming/source/overwrite contracts. Hosted acceptance must still
-exercise a fresh patched run, a single-native retry, a JAR-only retry, and a
-consumer-only retry, including the maintenance compatibility leg. Check that the
-unaffected native artifact IDs and the resolved source SHA stay unchanged.
-
-A review-only commit may include `[skip ci]` when hosted execution has explicitly
-been deferred. Remove skip directives from **every PR commit message** before
-merging, and perform hosted acceptance after CI is authorized. A squash merge
-that includes commit messages or a rebase merge can otherwise carry a skip
-directive onto `main` and suppress its push CI. Adding a clean final commit alone
-does not remove directives from earlier messages.
-
-An already-started pre-fix run retains its earlier workflow and artifact protocol.
-Start one fresh run containing the patch before testing partial reuse. Expired
-or deleted inputs require rebuilding the affected native outputs.
