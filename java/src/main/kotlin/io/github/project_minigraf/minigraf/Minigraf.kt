@@ -5,9 +5,8 @@ import java.util.UUID
 /**
  * Static entry points for Java callers.
  *
- * The UniFFI-generated factories live on the Kotlin companion object, so from Java
- * they read `MiniGrafDb.Companion.open(path)`. This facade lets Java write
- * `Minigraf.open(path)` instead. Kotlin callers can use either.
+ * Java callers can use `Minigraf.open(path)` instead of the UniFFI-generated
+ * `MiniGrafDb.Companion.open(path)`. Kotlin callers can use either.
  */
 object Minigraf {
     /** `valid_to` of a fact that is valid forever. */

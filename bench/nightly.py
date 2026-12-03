@@ -1,4 +1,4 @@
-"""Fail-closed adapter for the unchanged #839 JVM harness (core #858 contract)."""
+"""Run the unchanged #839 JVM benchmark and reject incomplete or invalid results for #858."""
 import hashlib
 import json
 import math

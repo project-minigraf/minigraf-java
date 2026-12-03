@@ -1,4 +1,4 @@
-"""Adapter contract tests; synthetic times test arithmetic, never performance."""
+"""Check the nightly runner’s arithmetic with made-up timings, not performance measurements."""
 import contextlib
 import copy
 import hashlib
