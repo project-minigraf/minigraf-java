@@ -45,10 +45,14 @@ cd java
 
 ## Cascade release
 
-This repo receives a `core-release` repository_dispatch from the minigraf monorepo
-cascade whenever a new version of the `minigraf` core crate is published. The release
-workflow pins the new version, commits, tags, builds native libraries for all four
-platforms, and publishes the fat JAR to Maven Central.
+After a core release, the cascade sends this repository a `core-release` event.
+The workflow on `main` selects `main` for 3.x and `v2.x` for 2.x. It pins the
+exact core version, builds the native libraries and tests the JAR, then commits
+and tags the prepared source and publishes the fat JAR to Maven Central.
+
+Retry from `main` with `gh workflow run release.yml --ref main -f version=<full-tag>`.
+Do not delete or move the tag. For details on retries and partial publication,
+see the [release guide on the default branch](https://github.com/project-minigraf/minigraf-java/blob/main/README.md#cascade-release).
 
 ## License
 
