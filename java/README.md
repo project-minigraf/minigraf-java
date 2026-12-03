@@ -76,7 +76,7 @@ db.checkpoint()
 
 ### Java
 
-Use the `Minigraf` facade for static factory methods. Without it, Java has to go through the Kotlin companion object (`MiniGrafDb.Companion.open(path)`).
+From Java, call `Minigraf.open(path)` instead of `MiniGrafDb.Companion.open(path)`.
 
 ```java
 import io.github.project_minigraf.minigraf.Minigraf;
@@ -117,11 +117,12 @@ try (MiniGrafFactLog log = src.factLog(Minigraf.filter().build());
 }   // close() without finish() abandons the build and leaves no file
 ```
 
-`Minigraf.options().queryMemoryLimit(bytes)` caps the bytes one query may hold, counted
-per entry by the operators that keep state (join build sides, negation and `or` tables,
-distinct sets, aggregate groups, window rows, rule-derived facts). A query that would
-hold more fails with QRY-012 and frees what it held. The default, and `Long.MAX_VALUE`,
-is no limit. Rows a cursor returns are not counted, so read a large answer with `query()`.
+`Minigraf.options().queryMemoryLimit(bytes)` limits temporary query state. Operators
+count the bytes per entry for join build sides, negation and `or` tables, distinct
+sets, aggregate groups, window rows, and rule-derived facts. A query that exceeds
+the limit releases its temporary state and throws QRY-012. The default is no limit,
+as is `Long.MAX_VALUE`. Returned cursor rows do not count toward the limit. For large results, open a
+cursor with `query()` and read it in batches.
 
 Query text may override some settings with keywords such as `:max-derived-facts 1000`.
 `allowOverrides(...)` lists the `Overridable` keywords it may use (`MAX_DERIVED_FACTS`,
@@ -148,9 +149,12 @@ count is `[API-017]`.
 Kotlin callers can use `cursor.batches()` and `log.records()` directly, and the
 generated constructors with named arguments (`OpenOptions(readOnly = true)`).
 
-All UniFFI objects are `AutoCloseable`: `close()` frees the native object. The
-shim's own close methods are named `release()` (cursor, fact log) and `abandon()`
-(log writer) here, because `close()` is taken.
+Use Java try-with-resources or Kotlin `use` to close a UniFFI object. Its
+`close()` frees the native object, releases a cursor or fact log, and abandons
+an unfinished log writer, as applicable. You do not need another call at the
+end of the scope. If you need to end the operation while keeping the wrapper,
+call `release()` on a cursor or fact log, or `abandon()` on an unfinished log
+writer. The enclosing scope still calls `close()` to free the wrapper.
 
 A record's value is a `MiniGrafValue` (`Text`, `Int64`, `Float64`, `Bool`, `Ref`,
 `Keyword`, `Null`), so a ref and a string stay different. `Minigraf.VALID_TIME_FOREVER`
@@ -190,12 +194,12 @@ and a `UUID` element is a ref. A set inside a set is `MiniGrafException.Api` wit
 values come back as JSON arrays from `execute` and as `MiniGrafValue.Set` in fact records.
 
 Errors are `MiniGrafException.Parse`, `.Query`, `.Storage`, `.Api` (a bad argument, a
-closed object, a bind mistake) or `.Other`.
+closed object, an invalid query binding) or `.Other`.
 
 `withMaxDerivedFacts(n)`, `withQueryMemoryLimit(bytes)` and `withMaxIterations(n)` each
 return a new prepared query with that limit; the one they are called on is unchanged.
-They are application code, so `allowOverrides` does not apply to them, and an allowed
-keyword in the query text still overrides them. `Long.MAX_VALUE` means no limit and a
+`allowOverrides` does not restrict these setters. A permitted override in the
+query text still takes precedence. `Long.MAX_VALUE` means no limit and a
 negative value is `[API-017]`. A derived query keeps its database open, as any prepared
 query does.
 
@@ -269,8 +273,8 @@ db.registerAggregate("product", () -> new MiniGrafAccumulator() {
   thread-safe. One accumulator is used by one query on one thread at a time.
 - **Cost.** Each call crosses the FFI once: one JVM call per value.
 - **Re-entry.** A callback may query the same database, open a cursor or register another
-  function. Inside a write transaction, the calls the core refuses there still return
-  `INT-001`.
+  function. During a write transaction, the calls listed under [Write transactions](#write-transactions)
+  return `INT-001` when made from the callback.
 
 ## Write transactions
 
@@ -303,35 +307,41 @@ try (MiniGrafWriteTransaction tx = db.beginWriteWith(Minigraf.txOptions().chunkF
 }
 ```
 
-- `db.beginWrite()` uses the database's options; `db.beginWrite(options)` (Kotlin) or `db.beginWriteWith(options)` (Java, with `Minigraf.txOptions()`) takes `TxOptions`. An option left
-  `null` is the database's: `synchronous` (`SyncMode.FULL` / `NORMAL`) is this commit's
-  WAL sync, `chunkFacts` the facts staged before a file database writes the transaction
-  in chunks (negative is API-017). Read-only databases throw API-014.
+- `db.beginWrite()` uses the database's options; `db.beginWrite(options)` (Kotlin) or `db.beginWriteWith(options)` (Java, with `Minigraf.txOptions()`) takes `TxOptions`. A `null`
+  option uses the database default. `synchronous` (`SyncMode.FULL` / `NORMAL`) controls
+  how this transaction syncs the WAL. `chunkFacts` sets how many facts a file database
+  stages before writing the transaction in chunks (negative is API-017).
+  Read-only databases throw API-014.
 - `tx.execute(datalog)` returns what `db.execute` returns; a staged write returns
   `{"ok":true}`. A statement that fails stages nothing and leaves the transaction open.
   There are no cursors or prepared queries inside a transaction.
-- `tx.commit()` applies everything as one transaction; a commit that fails rolls back.
-  `tx.rollback()` discards it. Either way it is finished: `execute`, `incomingRefs` and `commit` then
-  throw API-018, and `rollback` does nothing.
+- `tx.commit()` applies the staged writes as one transaction. A commit error
+  does not always mean a rollback: an automatic checkpoint can fail after the
+  transaction is applied. Check whether the writes took effect before retrying.
+  `tx.rollback()` discards the staged writes. After either call the transaction
+  is finished: `execute`, `incomingRefs`, and `commit` throw API-018, and
+  `rollback` does nothing. A call rejected from the transaction's own callback
+  does not finish the transaction.
 - Commit is always explicit. `close()` (and `use { }`, try-with-resources) frees the transaction
   and rolls it back unless it committed; after `close()` the object cannot be used. The
   garbage collector may never free an abandoned one, so do not rely on it.
 - An open transaction holds the database's write lock until it finishes, so end every
   transaction explicitly or through `use { }` or try-with-resources. On the thread that began it, database
   calls (`execute`, `query`, `prepare`, `factLog`, `checkpoint`, another `beginWrite`, prepared queries) fail with INT-001, and so do user functions its statements run. A user function that calls the transaction it runs in (`execute`, `incomingRefs`, `commit`, `rollback`) gets INT-001 too. On
-  other threads, writes and begins wait until it ends; queries read the committed
-  state. Use a transaction on the thread that began it: a thread that uses one it did
-  not begin and then writes through the database waits on that transaction.
+  other threads, writes and attempts to start a transaction wait until it
+  ends; queries read committed data. Use the handle on the thread that opened
+  it. If another thread uses the handle and then writes through the database,
+  that write waits for the open transaction.
 - Rules registered inside a transaction stay registered after a rollback.
 - The transaction keeps its database open until it is closed.
 
 ### Incoming references (v3)
 
-`tx.incomingRefs(target: String, maxLinks: Long, maxRecords: Long)` discovers all
-live incoming scalar references in the current write view, including earlier
-statements in the transaction. It stages nothing and may be retried after either
-outcome. Require `IncomingRefs.Complete` before staging deletes. Exhaustion has
-**no partial link list**, and is distinct from a complete result with no links.
+`tx.incomingRefs(target: String, maxLinks: Long, maxRecords: Long)` finds live
+incoming scalar references visible to this transaction, including its earlier
+writes. The lookup makes no changes. You can retry after either outcome.
+Require `IncomingRefs.Complete` before staging deletes. A complete result can
+have no links; `IncomingRefs.Exhausted` never returns a partial list.
 
 ```java
 try (MiniGrafWriteTransaction tx = db.beginWrite()) {
@@ -358,11 +368,12 @@ Use `import io.github.project_minigraf.minigraf.*;` for these types. Kotlin uses
 properties `links`, `source`, `attribute`, `budget`, and `recordsExamined`.
 
 - `maxLinks` caps distinct `(source, attribute)` pairs in a complete result.
-  `maxRecords` caps stored fact versions examined across all layers, including
-  superseded versions, retractions and lookahead. `recordsExamined` never exceeds
+  `maxRecords` caps matching stored versions examined across visible layers,
+  including superseded versions and retractions. `recordsExamined` never exceeds
   `maxRecords`, but may differ before and after a checkpoint for the same links.
-- Both budgets are nonnegative `Long` counts, and zero is a real limit. A zero
-  records budget can complete empty only when no record needs inspection. Limits
+- Both budgets are nonnegative `Long` counts, and zero is a valid limit. A zero
+  record budget can return an empty `Complete` only when no matching record
+  needs inspection. Limits
   do not reserve memory up front. Result order is unspecified.
 - Only stored top-level Ref values count: Keywords (even aliases of the target),
   Strings, references inside sets and rule-derived facts are excluded. The newest
@@ -372,7 +383,7 @@ properties `links`, `source`, `attribute`, `budget`, and `recordsExamined`.
   counts that cannot fit the native platform are API-017. A committed or rolled
   back transaction is API-018, checked before arguments. Callback reentry is
   INT-001, checked before locking or validation, so it cannot block on itself.
-  Storage and decoding failures remain errors, never complete-empty or exhausted.
+  Storage and decoding failures raise errors instead of returning a lookup outcome.
 
 ## Links
 
