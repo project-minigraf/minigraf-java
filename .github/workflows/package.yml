@@ -184,6 +184,8 @@ jobs:
             source/out/${{ matrix.lib-name }}
             ${{ inputs.artifact-suffix == '' && 'source/out/ci-native.json' || '' }}
           if-no-files-found: error
+          # Release artifacts stay immutable; see .github/ci-artifacts.md for
+          # recovery when a later upload fails after this one has succeeded.
           overwrite: ${{ inputs.artifact-suffix == '' }}
       - uses: actions/upload-artifact@v4
         with:

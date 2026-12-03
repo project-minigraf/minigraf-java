@@ -452,6 +452,9 @@ def check_jar(dist, version, ns):
 
 
 def ci_native_identity(source, provenance, version, prefix):
+    # Ordinary CI may reuse natives built with different floating toolchain
+    # versions. This identity verifies source/dependency consistency, not a
+    # compiler-version lock; see ci-artifacts.md for the policy and limits.
     sha = command(['git', 'rev-parse', 'HEAD'], cwd=source, capture=True)
     receipt = json.loads(provenance.read_text())
     if (not isinstance(receipt, dict) or set(receipt) != {'dependency', 'prepared_sha'}

@@ -246,6 +246,7 @@ jobs:
 
       - uses: actions/download-artifact@v4
         with:
+          github-token: ${{ github.token }}
           name: dist-jar-${{ inputs.artifact-suffix || 'ci' }}
           path: dist
 
@@ -272,6 +273,7 @@ jobs:
       ref: ${{ needs.sources.outputs.v2x_sha }}
       version: 0.0.0-ci
       artifact-prefix: v2x-
+      artifact-suffix: ${{ inputs.artifact-suffix || '' }}
 
   consumer-v2x:
     name: Consumer test (${{ matrix.name }})
@@ -327,6 +329,7 @@ jobs:
 
       - uses: actions/download-artifact@v4
         with:
+          github-token: ${{ github.token }}
           name: v2x-dist-jar-${{ inputs.artifact-suffix || 'ci' }}
           path: dist
 
