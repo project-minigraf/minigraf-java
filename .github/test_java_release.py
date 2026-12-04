@@ -118,25 +118,29 @@ Example: `{coordinate}`, with JNA 5.14.0 unchanged.
                             pipeline.stamp_java(root, {'semver': '3.0.0'})
                         self.assertEqual(invalid_path.read_text(), invalid)
 
-    def test_stamp_keeps_the_actual_readme_prerelease_example(self):
+    def test_stamp_preserves_actual_readmes_outside_installation_versions(self):
+        def mask_installation_versions(text):
+            text = re.sub(r'(?m)^([ \t]*implementation[ \t]*(?:\([ \t]*)?["\']'
+                          r'io\.github\.project-minigraf:minigraf-jvm:)[^"\'\r\n]+',
+                          r'\1VERSION', text)
+            return re.sub(r'(<artifactId>minigraf-jvm</artifactId>\s*<version>)[^<]+',
+                          r'\1VERSION', text)
+
         repository = Path(__file__).resolve().parents[1]
-        readme = (repository / 'README.md').read_text()
-        match = re.search(r'Maven keeps the full SemVer spelling.*?(?=\nThe 3\.x generated bindings)',
-                          readme, re.DOTALL)
-        self.assertIsNotNone(match, 'README is missing the release-version explanation')
-        example = match.group()
-        self.assertIn('3.0.0-alpha', example)
+        originals = {name: (repository / name).read_text() for name in ['README.md', 'java/README.md']}
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             (root / 'java').mkdir()
-            for name in ['README.md', 'java/README.md']:
-                (root / name).write_text((repository / name).read_text())
+            for name, original in originals.items():
+                (root / name).write_text(original)
             pipeline.stamp_java(root, {'semver': '3.0.0'})
-            self.assertIn(example, (root / 'README.md').read_text())
-            for name in ['README.md', 'java/README.md']:
-                text = (root / name).read_text()
-                self.assertIn('implementation("io.github.project-minigraf:minigraf-jvm:3.0.0")', text)
-                self.assertRegex(text, r'<artifactId>minigraf-jvm</artifactId>\s*<version>3\.0\.0</version>')
+            for name, original in originals.items():
+                with self.subTest(readme=name):
+                    text = (root / name).read_text()
+                    self.assertEqual(mask_installation_versions(text), mask_installation_versions(original))
+                    self.assertRegex(text, r'(?m)^[ \t]*implementation[^\r\n]*["\']'
+                                     r'io\.github\.project-minigraf:minigraf-jvm:3\.0\.0["\']')
+                    self.assertRegex(text, r'<artifactId>minigraf-jvm</artifactId>\s*<version>3\.0\.0</version>')
 
     def test_resolved_version_and_jna_not_requested_version(self):
         pipeline.check_resolution('MINIGRAF_RESOLVED=3.0.0-alpha\nJNA_RESOLVED=5.14.0', '3.0.0-alpha')

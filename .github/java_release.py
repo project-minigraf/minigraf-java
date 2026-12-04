@@ -301,7 +301,7 @@ def stamp_java(source, plan):
         text, xml_count = re.subn(r'(<artifactId>minigraf-jvm</artifactId>\s*<version>)[^<]+',
                                   lambda m: m[1] + plan['semver'], text)
         if not xml_count:
-            raise ReleaseError(f'{path}: missing minigraf-jvm installation coordinate')
+            raise ReleaseError(f'{path}: missing minigraf-jvm Maven <version>')
         path.write_text(text)
 
 
