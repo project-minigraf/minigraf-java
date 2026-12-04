@@ -33,6 +33,25 @@ class JavaArtifacts(unittest.TestCase):
                 for path in ['README.md', 'java/README.md']:
                     self.assertEqual((root / path).read_text(), text.replace('2.0.12', version))
 
+    def test_stamp_preserves_inline_markdown_punctuation(self):
+        text = '''implementation("io.github.project-minigraf:minigraf-jvm:3.0.0-alpha")
+<dependency><artifactId>minigraf-jvm</artifactId><version>3.0.0-alpha</version></dependency>
+<dependency><artifactId>jna</artifactId><version>5.14.0</version></dependency>
+`io.github.project-minigraf:minigraf-jvm:3.0.0-alpha`, with JNA 5.14.0 unchanged.
+'''
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / 'java').mkdir()
+            paths = [root / 'README.md', root / 'java/README.md']
+            for version in ['3.0.0-alpha', '3.0.0-beta']:
+                with self.subTest(version=version):
+                    for path in paths:
+                        path.write_text(text)
+                    pipeline.stamp_java(root, {'semver': version})
+                    expected = text.replace('3.0.0-alpha', version)
+                    for path in paths:
+                        self.assertEqual(path.read_text(), expected, str(path.relative_to(root)))
+
     def test_resolved_version_and_jna_not_requested_version(self):
         pipeline.check_resolution('MINIGRAF_RESOLVED=3.0.0-alpha\nJNA_RESOLVED=5.14.0', '3.0.0-alpha')
         for value in ['MINIGRAF_RESOLVED=3.0.0-beta\nJNA_RESOLVED=5.14.0',
