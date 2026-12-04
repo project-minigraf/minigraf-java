@@ -64,6 +64,80 @@ Use io.github.project-minigraf:minigraf-jvm:{version}.
                     for path in paths:
                         self.assertEqual(path.read_text(), expected, str(path.relative_to(root)))
 
+    def test_stamp_accepts_gradle_installation_forms(self):
+        coordinate = 'io.github.project-minigraf:minigraf-jvm:3.0.0-alpha'
+        snippets = [
+            f'    implementation("{coordinate}")',
+            f"implementation ( '{coordinate}' ); // install MiniGraf",
+            f'implementation "{coordinate}"',
+            f"implementation '{coordinate}';",
+        ]
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / 'java').mkdir()
+            paths = [root / 'README.md', root / 'java/README.md']
+            for snippet in snippets:
+                with self.subTest(snippet=snippet):
+                    text = snippet + '''
+<dependency><artifactId>minigraf-jvm</artifactId><version>3.0.0-alpha</version></dependency>
+<dependency><artifactId>jna</artifactId><version>5.14.0</version></dependency>
+'''
+                    for path in paths:
+                        path.write_text(text)
+                    pipeline.stamp_java(root, {'semver': '3.0.0'})
+                    for path in paths:
+                        self.assertEqual(path.read_text(), text.replace('3.0.0-alpha', '3.0.0'))
+
+    def test_stamp_requires_a_gradle_installation_coordinate_in_each_readme(self):
+        coordinate = 'io.github.project-minigraf:minigraf-jvm:3.0.0-alpha'
+        missing_or_invalid = [
+            '',
+            f'// implementation("{coordinate}")',
+            f'Example: `implementation("{coordinate}")`',
+            'implementation("net.java.dev.jna:jna:5.14.0")',
+            f'''implementation("{coordinate}')''',
+            f'implementation("{coordinate}"',
+            'implementation("io.github.project-minigraf:minigraf-jvm:3.0")',
+        ]
+        suffix = f'''
+Example: `{coordinate}`, with JNA 5.14.0 unchanged.
+<dependency><artifactId>minigraf-jvm</artifactId><version>3.0.0-alpha</version></dependency>
+'''
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / 'java').mkdir()
+            paths = [root / 'README.md', root / 'java/README.md']
+            for invalid_path in paths:
+                for snippet in missing_or_invalid:
+                    with self.subTest(path=str(invalid_path.relative_to(root)), snippet=snippet):
+                        for path in paths:
+                            path.write_text(f'implementation("{coordinate}")' + suffix)
+                        invalid = snippet + suffix
+                        invalid_path.write_text(invalid)
+                        with self.assertRaisesRegex(ReleaseError, 'missing minigraf-jvm installation coordinate'):
+                            pipeline.stamp_java(root, {'semver': '3.0.0'})
+                        self.assertEqual(invalid_path.read_text(), invalid)
+
+    def test_stamp_keeps_the_actual_readme_prerelease_example(self):
+        repository = Path(__file__).resolve().parents[1]
+        readme = (repository / 'README.md').read_text()
+        match = re.search(r'Maven keeps the full SemVer spelling.*?(?=\nThe 3\.x generated bindings)',
+                          readme, re.DOTALL)
+        self.assertIsNotNone(match, 'README is missing the release-version explanation')
+        example = match.group()
+        self.assertIn('3.0.0-alpha', example)
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / 'java').mkdir()
+            for name in ['README.md', 'java/README.md']:
+                (root / name).write_text((repository / name).read_text())
+            pipeline.stamp_java(root, {'semver': '3.0.0'})
+            self.assertIn(example, (root / 'README.md').read_text())
+            for name in ['README.md', 'java/README.md']:
+                text = (root / name).read_text()
+                self.assertIn('implementation("io.github.project-minigraf:minigraf-jvm:3.0.0")', text)
+                self.assertRegex(text, r'<artifactId>minigraf-jvm</artifactId>\s*<version>3\.0\.0</version>')
+
     def test_resolved_version_and_jna_not_requested_version(self):
         pipeline.check_resolution('MINIGRAF_RESOLVED=3.0.0-alpha\nJNA_RESOLVED=5.14.0', '3.0.0-alpha')
         for value in ['MINIGRAF_RESOLVED=3.0.0-beta\nJNA_RESOLVED=5.14.0',

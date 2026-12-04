@@ -100,8 +100,9 @@ its workflow definition.
 The workflow pins the exact crates.io version, keeps the dependency's features,
 and checks the locked dependency graph before building. It tests the source
 branch, seven native libraries, reproducible JAR and six consumer environments (including
-Alpine) before creating the immutable tag. Maven keeps the full SemVer spelling:
-`io.github.project-minigraf:minigraf-jvm:3.0.0-alpha`, with JNA 5.14.0 unchanged.
+Alpine) before creating the immutable tag. Maven keeps the full SemVer spelling,
+including prerelease suffixes such as `3.0.0-alpha`. The JNA dependency remains
+at `5.14.0`.
 The 3.x generated bindings use `io.github.project_minigraf.minigraf`; 2.x uses
 `uniffi.minigraf_ffi`. The workflow sets the install versions in both READMEs for
 the selected release line. Each consumer verifies that it resolved the
