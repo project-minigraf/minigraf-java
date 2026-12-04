@@ -33,22 +33,34 @@ class JavaArtifacts(unittest.TestCase):
                 for path in ['README.md', 'java/README.md']:
                     self.assertEqual((root / path).read_text(), text.replace('2.0.12', version))
 
-    def test_stamp_preserves_inline_markdown_punctuation(self):
-        text = '''implementation("io.github.project-minigraf:minigraf-jvm:3.0.0-alpha")
-<dependency><artifactId>minigraf-jvm</artifactId><version>3.0.0-alpha</version></dependency>
+    def test_stamp_preserves_coordinate_punctuation(self):
+        template = '''implementation("io.github.project-minigraf:minigraf-jvm:{version}")
+implementation 'io.github.project-minigraf:minigraf-jvm:{version}'
+<dependency><artifactId>minigraf-jvm</artifactId><version>{version}</version></dependency>
 <dependency><artifactId>jna</artifactId><version>5.14.0</version></dependency>
-`io.github.project-minigraf:minigraf-jvm:3.0.0-alpha`, with JNA 5.14.0 unchanged.
+`io.github.project-minigraf:minigraf-jvm:{version}`, with JNA 5.14.0 unchanged.
+(io.github.project-minigraf:minigraf-jvm:{version})
+Use io.github.project-minigraf:minigraf-jvm:{version}.
+<code>io.github.project-minigraf:minigraf-jvm:{version}</code>
 '''
+        cases = [
+            ('3.0.0-alpha', '3.0.0-alpha'),
+            ('3.0.0-alpha', '3.0.0-beta'),
+            ('3.0.0-alpha', '3.0.0'),
+            ('2.0.13', '2.0.14'),
+            ('3.0.0-rc1', '3.0.0'),
+            ('3.0.0-alpha.1-+build.2-', '3.0.0'),
+        ]
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             (root / 'java').mkdir()
             paths = [root / 'README.md', root / 'java/README.md']
-            for version in ['3.0.0-alpha', '3.0.0-beta']:
-                with self.subTest(version=version):
+            for source_version, version in cases:
+                with self.subTest(source_version=source_version, version=version):
                     for path in paths:
-                        path.write_text(text)
+                        path.write_text(template.format(version=source_version))
                     pipeline.stamp_java(root, {'semver': version})
-                    expected = text.replace('3.0.0-alpha', version)
+                    expected = template.format(version=version)
                     for path in paths:
                         self.assertEqual(path.read_text(), expected, str(path.relative_to(root)))
 

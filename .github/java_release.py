@@ -284,9 +284,13 @@ def summarize(args, plan):
 
 
 def stamp_java(source, plan):
+    coordinate = (r'(io\.github\.project-minigraf:minigraf-jvm:)'
+                  r'[0-9]+\.[0-9]+\.[0-9]+'
+                  r'(?:-[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?'
+                  r'(?:\+[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?')
     for name in ['README.md', 'java/README.md']:
         path = source / name
-        text, count = re.subn(r'(io\.github\.project-minigraf:minigraf-jvm:)[^"`\s]+',
+        text, count = re.subn(coordinate,
                               lambda m: m[1] + plan['semver'], path.read_text())
         text, xml_count = re.subn(r'(<artifactId>minigraf-jvm</artifactId>\s*<version>)[^<]+',
                                   lambda m: m[1] + plan['semver'], text)
