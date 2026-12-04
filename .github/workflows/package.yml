@@ -21,6 +21,7 @@ on:
         type: string
         default: ''
       artifact-suffix:
+        description: 'Empty selects stable names for CI; releases pass their preparation attempt'
         required: false
         type: string
         default: ''
@@ -165,17 +166,33 @@ jobs:
             exit 1
           fi
 
+      # Keep the binary and its CI identity in one artifact. Release receipts
+      # retain their existing schema and explicitly scoped artifact names.
+      - name: Record CI native identity and digest
+        if: inputs.artifact-suffix == ''
+        env:
+          NATIVE_TARGET: ${{ matrix.target }}
+          VERSION: ${{ inputs.version }}
+          ARTIFACT_PREFIX: ${{ inputs.artifact-prefix }}ci-
+        run: python W/.github/java_release.py ci-native
+
       - name: Upload native
         uses: actions/upload-artifact@v4
         with:
-          name: ${{ inputs.artifact-prefix }}${{ inputs.artifact-suffix || github.run_attempt }}-native-${{ matrix.target }}
-          path: source/out/${{ matrix.lib-name }}
+          name: ${{ inputs.artifact-prefix }}${{ inputs.artifact-suffix || 'ci' }}-native-${{ matrix.target }}
+          path: |
+            source/out/${{ matrix.lib-name }}
+            ${{ inputs.artifact-suffix == '' && 'source/out/ci-native.json' || '' }}
           if-no-files-found: error
+          # Release artifacts stay immutable; see .github/ci-artifacts.md for
+          # recovery when a later upload fails after this one has succeeded.
+          overwrite: ${{ inputs.artifact-suffix == '' }}
       - uses: actions/upload-artifact@v4
         with:
-          name: ${{ inputs.artifact-prefix }}provenance-${{ inputs.artifact-suffix || github.run_attempt }}-${{ matrix.target }}
+          name: ${{ inputs.artifact-prefix }}provenance-${{ inputs.artifact-suffix || 'ci' }}-${{ matrix.target }}
           path: receipts/*.json
           if-no-files-found: error
+          overwrite: ${{ inputs.artifact-suffix == '' }}
 
 
   jar:
@@ -216,24 +233,28 @@ jobs:
       - uses: actions/download-artifact@v4
         with:
           github-token: ${{ github.token }}
-          pattern: ${{ inputs.artifact-prefix }}${{ inputs.artifact-suffix || github.run_attempt }}-native-*
+          pattern: ${{ inputs.artifact-prefix }}${{ inputs.artifact-suffix || 'ci' }}-native-*
           path: natives-staging
+          merge-multiple: false
       - name: Verify source before assembling
         env:
           PROVENANCE_FILE: receipts/provenance-jar.json
         run: python W/.github/java_release.py guard
       - name: Assemble, inspect and reproduce the seven-native JAR
         env:
+          REUSE_CI_NATIVES: ${{ inputs.artifact-suffix == '' }}
           VERSION: ${{ inputs.version }}
-          ARTIFACT_PREFIX: ${{ inputs.artifact-prefix }}${{ inputs.artifact-suffix || github.run_attempt }}-
+          ARTIFACT_PREFIX: ${{ inputs.artifact-prefix }}${{ inputs.artifact-suffix || 'ci' }}-
         run: python W/.github/java_release.py assemble
       - uses: actions/upload-artifact@v4
         with:
-          name: ${{ inputs.artifact-prefix }}dist-jar-${{ inputs.artifact-suffix || github.run_attempt }}
+          name: ${{ inputs.artifact-prefix }}dist-jar-${{ inputs.artifact-suffix || 'ci' }}
           path: dist/*
           if-no-files-found: error
+          overwrite: ${{ inputs.artifact-suffix == '' }}
       - uses: actions/upload-artifact@v4
         with:
-          name: ${{ inputs.artifact-prefix }}provenance-${{ inputs.artifact-suffix || github.run_attempt }}-jar
+          name: ${{ inputs.artifact-prefix }}provenance-${{ inputs.artifact-suffix || 'ci' }}-jar
           path: receipts/*.json
           if-no-files-found: error
+          overwrite: ${{ inputs.artifact-suffix == '' }}

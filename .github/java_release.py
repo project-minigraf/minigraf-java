@@ -451,7 +451,83 @@ def check_jar(dist, version, ns):
         raise ReleaseError(f'{base}: JNA runtime metadata differs')
 
 
-def assemble(source, staging, dist, version, prefix=''):
+def ci_native_identity(source, provenance, version, prefix):
+    # Ordinary CI may reuse natives built with different floating toolchain
+    # versions. This identity verifies source/dependency consistency, not a
+    # compiler-version lock; see ci-artifacts.md for the policy and limits.
+    sha = command(['git', 'rev-parse', 'HEAD'], cwd=source, capture=True)
+    receipt = json.loads(provenance.read_text())
+    if (not isinstance(receipt, dict) or set(receipt) != {'dependency', 'prepared_sha'}
+            or receipt['prepared_sha'] != sha):
+        raise ReleaseError(f'{provenance}: source differs from guarded commit {sha}')
+    return dict(schema=1, source_sha=sha, dependency=receipt['dependency'],
+                lock_sha256=storage.text_sha256(source / 'Cargo.lock'),
+                workflow_sha=os.environ['GITHUB_WORKFLOW_SHA'],
+                repository=os.environ['GITHUB_REPOSITORY'], run_id=os.environ['GITHUB_RUN_ID'],
+                artifact_prefix=prefix, version=version)
+
+
+def native_rust_targets(target):
+    return (['aarch64-apple-darwin', 'x86_64-apple-darwin']
+            if target == 'universal2' else [target])
+
+
+def record_ci_native(source, receipts, target, version, prefix):
+    if target not in NATIVES:
+        raise ReleaseError(f'unknown native target {target}')
+    filename = Path(NATIVES[target]).name
+    identity = ci_native_identity(source, receipts / f'provenance-{target}.json', version, prefix)
+    storage.write_json(source / 'out/ci-native.json', dict(
+        identity, target=target, rust_targets=native_rust_targets(target), filename=filename,
+        sha256=storage.sha256(source / 'out' / filename),
+        run_attempt=int(os.environ['GITHUB_RUN_ATTEMPT'])))
+
+
+def verify_ci_natives(source, staging, receipts, version, prefix):
+    """Accept earlier attempts only inside this run's exact guarded source/target set."""
+    identity = ci_native_identity(source, receipts / 'provenance-jar.json', version, prefix)
+    current_attempt = int(os.environ['GITHUB_RUN_ATTEMPT'])
+    expected = {prefix + 'native-' + target for target in NATIVES}
+    actual = {path.name for path in staging.iterdir()} if staging.is_dir() else set()
+    errors = []
+    if expected != actual:
+        errors.append(f'missing targets: {sorted(expected - actual)}; unexpected entries: {sorted(actual - expected)}')
+    for target, resource in NATIVES.items():
+        directory = staging / (prefix + 'native-' + target)
+        filename = Path(resource).name
+        try:
+            if directory.is_symlink() or not directory.is_dir():
+                raise ReleaseError('missing native directory')
+            files = list(directory.iterdir())
+            if ({path.name for path in files} != {filename, 'ci-native.json'}
+                    or any(path.is_symlink() or not path.is_file() for path in files)):
+                raise ReleaseError('expected exactly the native binary and ci-native.json')
+            manifest = json.loads((directory / 'ci-native.json').read_text())
+            if not isinstance(manifest, dict):
+                raise ReleaseError('native manifest is not an object')
+            attempt = manifest.get('run_attempt')
+            if type(attempt) is not int or not 1 <= attempt <= current_attempt:
+                raise ReleaseError('invalid or future producer attempt')
+            wanted = dict(identity, target=target, rust_targets=native_rust_targets(target),
+                          filename=filename, sha256=storage.sha256(directory / filename),
+                          run_attempt=attempt)
+            different = sorted(key for key in wanted.keys() | manifest.keys()
+                               if key not in wanted or key not in manifest
+                               or wanted[key] != manifest[key])
+            if different:
+                raise ReleaseError(f'manifest mismatch: {different}')
+        except (ReleaseError, OSError, ValueError) as error:
+            errors.append(f'{target}: {error}')
+    if errors:
+        raise ReleaseError('CI native artifact verification failed before assembly: '
+                           + '; '.join(errors)
+                           + '. Retry the affected native jobs for the pinned source; '
+                           'if the retained artifacts expired, rebuild the native set.')
+
+
+def assemble(source, staging, dist, version, prefix='', ci_receipts=None):
+    if ci_receipts is not None:
+        verify_ci_natives(source, staging, ci_receipts, version, prefix)
     ns = namespace(source)
     resources = source / 'java/src/main/resources/natives'
     if resources.exists():
@@ -553,7 +629,7 @@ def rebuild_publication(source, evidence, version):
 
 def main():
     parser = argparse.ArgumentParser()
-    parser.add_argument('stage', choices=['plan', 'prepare', 'materialize', 'guard', 'run', 'java-test', 'assemble',
+    parser.add_argument('stage', choices=['plan', 'prepare', 'materialize', 'guard', 'run', 'java-test', 'ci-native', 'assemble',
                                          'consumer', 'seal', 'tag', 'publish-plan', 'rebuild', 'publish', 'summary'])
     parser.add_argument('--source', type=Path, default=Path('source'))
     parser.add_argument('--prepared', type=Path, default=Path('prepared'))
@@ -589,8 +665,17 @@ def main():
             gradle(args.source, 'java', ['jar'])
             gradle(args.source, 'bench/manual', ['test'])
             command([sys.executable, '-I', '-m', 'unittest', 'discover', '-s', 'bench/tests', '-v'], cwd=args.source)
+    elif stage == 'ci-native':
+        if plan is not None:
+            raise ReleaseError('prepared releases require an explicit artifact suffix')
+        record_ci_native(args.source, args.receipts, os.environ['NATIVE_TARGET'],
+                         os.environ['VERSION'], os.environ['ARTIFACT_PREFIX'])
     elif stage == 'assemble':
-        assemble(args.source, Path('natives-staging'), args.dist, os.environ['VERSION'], os.environ.get('ARTIFACT_PREFIX', ''))
+        ci_receipts = args.receipts if os.environ.get('REUSE_CI_NATIVES') == 'true' else None
+        if ci_receipts is not None and plan is not None:
+            raise ReleaseError('prepared releases require an explicit artifact suffix')
+        assemble(args.source, Path('natives-staging'), args.dist, os.environ['VERSION'],
+                 os.environ.get('ARTIFACT_PREFIX', ''), ci_receipts=ci_receipts)
     elif stage == 'consumer':
         consumer(args.source, os.environ.get('CONSUMER_MODE', 'local'), args.dist, os.environ['VERSION'],
                  os.environ['LEG'], args.receipts / f'consumer-{os.environ["LEG"]}.json')

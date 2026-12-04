@@ -40,6 +40,37 @@ env:
   GRADLE_USER_HOME: ${{ github.workspace }}/.gradle-user-home
 
 jobs:
+  sources:
+    name: Pin source commits for this run
+    runs-on: ubuntu-latest
+    outputs:
+      source_sha: ${{ steps.source.outputs.sha }}
+      v2x_sha: ${{ steps.v2x.outputs.sha }}
+    steps:
+      - name: Require isolation for prepared releases
+        if: inputs.prepared-artifact != '' && inputs.artifact-suffix == ''
+        run: |
+          echo '::error::Prepared releases require an explicit artifact suffix'
+          exit 1
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.ref || github.sha }}
+          path: source
+          persist-credentials: false
+      - id: source
+        shell: bash
+        run: echo "sha=$(git -C source rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+      - uses: actions/checkout@v4
+        if: github.event_name == 'pull_request' && (github.base_ref == 'main' || github.base_ref == 'v3')
+        with:
+          ref: v2.x
+          path: maintenance
+          persist-credentials: false
+      - id: v2x
+        if: github.event_name == 'pull_request' && (github.base_ref == 'main' || github.base_ref == 'v3')
+        shell: bash
+        run: echo "sha=$(git -C maintenance rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+
   release-fixtures:
     runs-on: ubuntu-latest
     steps:
@@ -58,6 +89,7 @@ jobs:
       - run: python -m unittest discover -s .github -p 'test_java_*.py' -v
 
   rust-test:
+    needs: sources
     name: Rust tests (${{ matrix.os }})
     runs-on: ${{ matrix.os }}
     strategy:
@@ -72,7 +104,7 @@ jobs:
           persist-credentials: false
       - uses: actions/checkout@v4
         with:
-          ref: ${{ inputs.ref }}
+          ref: ${{ needs.sources.outputs.source_sha }}
           path: source
           persist-credentials: false
       - uses: actions/setup-python@v5
@@ -92,6 +124,7 @@ jobs:
       - run: python W/.github/java_release.py run cargo test --locked
 
   java-test:
+    needs: sources
     name: Java tests (${{ matrix.name }})
     runs-on: ubuntu-latest
     container: ${{ matrix.container }}
@@ -113,7 +146,7 @@ jobs:
           persist-credentials: false
       - uses: actions/checkout@v4
         with:
-          ref: ${{ inputs.ref }}
+          ref: ${{ needs.sources.outputs.source_sha }}
           path: source
           persist-credentials: false
       - uses: actions/setup-python@v5
@@ -147,10 +180,11 @@ jobs:
   # release.yml calls this workflow, so the jar is built and consumer-tested at
   # the release version from the tested commit before anything is tagged.
   package:
+    needs: sources
     name: Package
     uses: ./.github/workflows/package.yml
     with:
-      ref: ${{ inputs.ref }}
+      ref: ${{ needs.sources.outputs.source_sha }}
       version: ${{ inputs.version || '0.0.0-ci' }}
       prepared-artifact: ${{ inputs.prepared-artifact || '' }}
       artifact-suffix: ${{ inputs.artifact-suffix || '' }}
@@ -160,7 +194,7 @@ jobs:
   # platform the jar ships a native for.
   consumer:
     name: Consumer test (${{ matrix.name }})
-    needs: package
+    needs: [sources, package]
     runs-on: ${{ matrix.os }}
     container: ${{ matrix.container }}
     strategy:
@@ -187,7 +221,7 @@ jobs:
           persist-credentials: false
       - uses: actions/checkout@v4
         with:
-          ref: ${{ inputs.ref }}
+          ref: ${{ needs.sources.outputs.source_sha }}
           path: source
           persist-credentials: false
       - uses: actions/setup-python@v5
@@ -212,7 +246,8 @@ jobs:
 
       - uses: actions/download-artifact@v4
         with:
-          name: dist-jar-${{ inputs.artifact-suffix || github.run_attempt }}
+          github-token: ${{ github.token }}
+          name: dist-jar-${{ inputs.artifact-suffix || 'ci' }}
           path: dist
 
       - name: Run source line consumer with selected-version assertion
@@ -224,23 +259,25 @@ jobs:
       - if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: consumer-${{ inputs.artifact-suffix || github.run_attempt }}-${{ matrix.name }}
+          name: consumer-${{ inputs.artifact-suffix || 'ci' }}-${{ matrix.name }}
           path: receipts/*.json
           overwrite: true
           if-no-files-found: error
 
   package-v2x:
+    needs: sources
     name: Package v2.x with W
     if: github.event_name == 'pull_request' && (github.base_ref == 'main' || github.base_ref == 'v3')
     uses: ./.github/workflows/package.yml
     with:
-      ref: v2.x
+      ref: ${{ needs.sources.outputs.v2x_sha }}
       version: 0.0.0-ci
       artifact-prefix: v2x-
+      artifact-suffix: ${{ inputs.artifact-suffix || '' }}
 
   consumer-v2x:
     name: Consumer test (${{ matrix.name }})
-    needs: package-v2x
+    needs: [sources, package-v2x]
     runs-on: ${{ matrix.os }}
     container: ${{ matrix.container }}
     strategy:
@@ -267,7 +304,7 @@ jobs:
           persist-credentials: false
       - uses: actions/checkout@v4
         with:
-          ref: v2.x
+          ref: ${{ needs.sources.outputs.v2x_sha }}
           path: source
           persist-credentials: false
       - uses: actions/setup-python@v5
@@ -292,7 +329,8 @@ jobs:
 
       - uses: actions/download-artifact@v4
         with:
-          name: v2x-dist-jar-${{ inputs.artifact-suffix || github.run_attempt }}
+          github-token: ${{ github.token }}
+          name: v2x-dist-jar-${{ inputs.artifact-suffix || 'ci' }}
           path: dist
 
       - name: Run source line consumer with selected-version assertion
@@ -304,12 +342,13 @@ jobs:
       - if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: v2x-consumer-${{ inputs.artifact-suffix || github.run_attempt }}-${{ matrix.name }}
+          name: v2x-consumer-${{ inputs.artifact-suffix || 'ci' }}-${{ matrix.name }}
           path: receipts/*.json
           overwrite: true
           if-no-files-found: error
 
   readme-sync:
+    needs: sources
     name: README quick start matches the consumer test
     runs-on: ubuntu-latest
     steps:
@@ -320,7 +359,7 @@ jobs:
           persist-credentials: false
       - uses: actions/checkout@v4
         with:
-          ref: ${{ inputs.ref }}
+          ref: ${{ needs.sources.outputs.source_sha }}
           path: source
           persist-credentials: false
       - uses: actions/setup-python@v5
