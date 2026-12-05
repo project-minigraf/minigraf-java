@@ -284,14 +284,24 @@ def summarize(args, plan):
 
 
 def stamp_java(source, plan):
+    coordinate = (r'(io\.github\.project-minigraf:minigraf-jvm:)'
+                  r'[0-9]+\.[0-9]+\.[0-9]+'
+                  r'(?:-[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?'
+                  r'(?:\+[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?')
+    installation = re.compile(
+        r'^[ \t]*implementation(?:[ \t]*(?P<call>\()[ \t]*|[ \t]+)'
+        r'(?P<quote>["\'])' + coordinate +
+        r'(?P=quote)(?(call)[ \t]*\))[ \t]*;?[ \t]*(?://[^\r\n]*)?$', re.MULTILINE)
     for name in ['README.md', 'java/README.md']:
         path = source / name
-        text, count = re.subn(r'(io\.github\.project-minigraf:minigraf-jvm:)[^"\s]+',
-                              lambda m: m[1] + plan['semver'], path.read_text())
+        original = path.read_text()
+        if not installation.search(original):
+            raise ReleaseError(f'{path}: missing minigraf-jvm installation coordinate')
+        text = re.sub(coordinate, lambda m: m[1] + plan['semver'], original)
         text, xml_count = re.subn(r'(<artifactId>minigraf-jvm</artifactId>\s*<version>)[^<]+',
                                   lambda m: m[1] + plan['semver'], text)
-        if not count or not xml_count:
-            raise ReleaseError(f'{path}: missing minigraf-jvm installation coordinate')
+        if not xml_count:
+            raise ReleaseError(f'{path}: missing minigraf-jvm Maven <version>')
         path.write_text(text)
 
 
