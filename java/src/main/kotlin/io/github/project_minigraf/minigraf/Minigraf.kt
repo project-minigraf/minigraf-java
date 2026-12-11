@@ -92,6 +92,12 @@ object Minigraf {
     fun execute(prepared: MiniGrafPreparedQuery, bindings: Map<String, Any?>): String =
         prepared.execute(bindValues(bindings))
 
+    /** Runs a query or bounded update inside [transaction] with plain or typed bindings. */
+    @JvmStatic
+    @Throws(MiniGrafException::class)
+    fun executeWith(transaction: MiniGrafWriteTransaction, datalog: String, bindings: Map<String, Any?>): String =
+        transaction.executeWith(datalog, bindValues(bindings))
+
     /** Runs [prepared] with [bindings], as [execute] does, and returns a cursor. */
     @JvmStatic
     @Throws(MiniGrafException::class)
@@ -263,3 +269,7 @@ val MiniGrafException.text: String
         is MiniGrafException.Other -> msg
         is MiniGrafException.Api -> msg
     }
+
+/** Runs a query or bounded update with [bindings] (slot names without `$`). */
+fun MiniGrafWriteTransaction.executeWith(datalog: String, vararg bindings: Pair<String, Any?>): String =
+    executeWith(datalog, bindValues(bindings.toMap()))

@@ -156,3 +156,43 @@ its actual crate version. It does not claim to use a published alpha crate.
 ## License
 
 MIT OR Apache-2.0
+
+## Bounded updates and typed transaction execution
+
+`tx.executeWith(datalog: String, bindings: Map<String, MiniGrafBindValue>): String`
+accepts generated bind values. Kotlin also provides
+`tx.executeWith(datalog: String, vararg bindings: Pair<String, Any?>): String`,
+including an empty vararg list. Java uses
+`Minigraf.executeWith(transaction, datalog, Map<String, ?>)` with plain or typed
+values, like the prepared-query facade. Bind a template attribute with
+`"attr" to MiniGrafValue.Keyword(":task/status")`, and caps with `"work" to 1000`
+and `"writes" to 6`; Java uses the same values in its map.
+
+Literal updates use the transaction's existing `execute`; typed queries and
+updates use the method above. Updates run only inside an explicit write
+transaction: database-level `execute` rejects them with API-028. Both
+`:max-work` and `:max-writes` are required, whether literal integers or integer
+slots. Zero is a real cap; large nonnegative caps saturate on 32-bit targets.
+Slot names in the bindings omit `$`. Template attribute slots require Keyword
+values (a String gives API-024). Ref, Keyword and String retain their stored
+types; text containing quotes or Datalog is data.
+
+An update returns `{"ok":true}`; a typed query returns the usual query JSON.
+Nothing is staged on failure; earlier statements stay, and a corrected retry
+can succeed. Updates read earlier statements but not their own writes. Later
+queries and incoming-reference lookups see successful updates before commit.
+Commit is explicit; rollback discards the staged changes. Callback reentry is
+INT-001 before validation, and a finished transaction is API-018.
+
+Errors retain their codes: PRS-126..129 for update syntax (PRS-127 for missing
+budgets), PRS-115 for a negative cap, QRY-016 for exhausted work, QRY-017 for
+the write cap, QRY-018 for conflicting assertions/retractions, QRY-019 for a
+UDF reached by an update (including through a rule; it is not invoked), and
+QRY-020 for an invalid instantiated template. Bind failures are API-022
+(missing slot), API-023 (unsupported slot position), and API-024 (wrong kind).
+API-025 rejects forbidden overrides, API-019 invalid time windows, and QRY-012
+the query memory limit. Typed execution of transact, retract or rule is API-029,
+even with empty bindings; unfilled slots through `execute` are API-010.
+
+See the [core update contract](https://github.com/project-minigraf/minigraf/blob/main/docs/superpowers/specs/2026-12-11-1014-public-update-design.md)
+and [derived-write budgets](https://github.com/project-minigraf/minigraf/blob/main/docs/CONFIGURATION.md#derived-write-budgets).
