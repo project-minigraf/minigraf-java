@@ -280,8 +280,8 @@ db.registerAggregate("product", () -> new MiniGrafAccumulator() {
 
 A write transaction stages several `transact`, `retract` and `query` statements, with
 queries seeing what it staged, and then commits them as one transaction or rolls them
-back (minigraf#824). Available in the pinned, unreleased v3 core (commit
-`38b10383`), which also provides incoming references.
+back (minigraf#824).
+First in `3.0.0-alpha`, which also provides incoming references.
 
 ```kotlin
 val db = MiniGrafDb.open("bank.graph")
@@ -319,7 +319,8 @@ try (MiniGrafWriteTransaction tx = db.beginWriteWith(Minigraf.txOptions().chunkF
   does not always mean a rollback: an automatic checkpoint can fail after the
   transaction is applied. Check whether the writes took effect before retrying.
   `tx.rollback()` discards the staged writes. After either call the transaction
-  is finished: `execute`, `incomingRefs`, and `commit` throw API-018, and
+  is finished: `execute`, `executeWith`, `incomingRefs`, `commit` and
+  `commitWithVersion` throw API-018, and
   `rollback` does nothing. A call rejected from the transaction's own callback
   does not finish the transaction.
 - Commit is always explicit. `close()` (and `use { }`, try-with-resources) frees the transaction
@@ -327,13 +328,53 @@ try (MiniGrafWriteTransaction tx = db.beginWriteWith(Minigraf.txOptions().chunkF
   garbage collector may never free an abandoned one, so do not rely on it.
 - An open transaction holds the database's write lock until it finishes, so end every
   transaction explicitly or through `use { }` or try-with-resources. On the thread that began it, database
-  calls (`execute`, `query`, `prepare`, `factLog`, `checkpoint`, another `beginWrite`, prepared queries) fail with INT-001, and so do user functions its statements run. A user function that calls the transaction it runs in (`execute`, `incomingRefs`, `commit`, `rollback`) gets INT-001 too. On
+  calls (`execute`, `query`, `prepare`, `factLog`, `checkpoint`, another `beginWrite`, prepared queries) fail with INT-001, and so do user functions its statements run. A user function that calls the transaction it runs in (`execute`, `incomingRefs`, `commit`, `commitWithVersion`, `rollback`) gets INT-001 too. On
   other threads, writes and attempts to start a transaction wait until it
   ends; queries read committed data. Use the handle on the thread that opened
   it. If another thread uses the handle and then writes through the database,
   that write waits for the open transaction.
 - Rules registered inside a transaction stay registered after a rollback.
 - The transaction keeps its database open until it is closed.
+
+### Read and commit versions
+
+To tell whether a read included a write, compare two transaction numbers from the same
+open database (minigraf#1031, first in the next 3.0.0-line release):
+
+```kotlin
+val version = db.beginWrite().use { tx ->
+    tx.execute("(transact [[:alice :balance 90]])")
+    tx.commitWithVersion() // a ULong, or null if there was nothing to record
+}
+
+db.query("(query [:find ?b :where [:alice :balance ?b]])").use { cursor ->
+    if (version != null && cursor.snapshotVersion() >= version) {
+        // The history this query reads includes the commit, even if a filter hides its facts.
+    }
+}
+```
+
+Java cannot call methods that return a Kotlin `ULong`, so it uses static methods that
+return `BigInteger`:
+
+```java
+try (MiniGrafWriteTransaction tx = db.beginWrite()) {
+    tx.execute("(transact [[:alice :balance 90]])");
+    BigInteger version = Minigraf.commitWithVersion(tx); // or null
+    try (MiniGrafCursor cursor = db.query("(query [:find ?b :where [:alice :balance ?b]])")) {
+        boolean included = version != null && Minigraf.snapshotVersion(cursor).compareTo(version) >= 0;
+    }
+}
+```
+
+- `cursor.snapshotVersion()` returns the newest transaction number recorded in the
+  history the cursor reads, or 0 for an empty history. It also works after the last row.
+  After `release()` it throws API-018; after `close()` (or `use { }`) the object cannot be used.
+- A failed lookup can be retried while rows remain. If the lookup made at the end of the
+  rows fails, `snapshotVersion()` throws that error from then on; the rows are not affected.
+- An error from `commitWithVersion()` gives no number, even if reads already show the facts.
+- Do not compare numbers across a reopen, between files or after the 64-bit counter runs
+  out, or take one as proof of durability. See [comparison limits](https://github.com/project-minigraf/minigraf/blob/main/docs/DURABILITY.md#read-and-commit-versions).
 
 ### Incoming references (v3)
 
