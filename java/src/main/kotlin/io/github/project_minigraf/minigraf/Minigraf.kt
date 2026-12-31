@@ -1,5 +1,6 @@
 package io.github.project_minigraf.minigraf
 
+import java.math.BigInteger
 import java.util.UUID
 
 /**
@@ -97,6 +98,23 @@ object Minigraf {
     @Throws(MiniGrafException::class)
     fun executeWith(transaction: MiniGrafWriteTransaction, datalog: String, bindings: Map<String, Any?>): String =
         transaction.executeWith(datalog, bindValues(bindings))
+
+    /**
+     * [MiniGrafCursor.snapshotVersion] for Java, which cannot call a method that
+     * returns a Kotlin `ULong`.
+     */
+    @JvmStatic
+    @Throws(MiniGrafException::class)
+    fun snapshotVersion(cursor: MiniGrafCursor): BigInteger = cursor.snapshotVersion().toBigInteger()
+
+    /**
+     * [MiniGrafWriteTransaction.commitWithVersion] for Java; `null` when there were
+     * no facts to record.
+     */
+    @JvmStatic
+    @Throws(MiniGrafException::class)
+    fun commitWithVersion(transaction: MiniGrafWriteTransaction): BigInteger? =
+        transaction.commitWithVersion()?.toBigInteger()
 
     /** Runs [prepared] with [bindings], as [execute] does, and returns a cursor. */
     @JvmStatic
@@ -273,3 +291,5 @@ val MiniGrafException.text: String
 /** Runs a query or bounded update with [bindings] (slot names without `$`). */
 fun MiniGrafWriteTransaction.executeWith(datalog: String, vararg bindings: Pair<String, Any?>): String =
     executeWith(datalog, bindValues(bindings.toMap()))
+
+internal fun ULong.toBigInteger(): BigInteger = BigInteger(toString())
